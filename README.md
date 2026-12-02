@@ -9,6 +9,7 @@ Site de suivi en direct de la Backyard de l'Hirondelle (forêt de Tronçais, 5 e
 | `data/parcours/` | Le tracé officiel de la boucle (GPX). |
 | `data/ign/` | Les données IGN de la zone (photo aérienne, altitudes LiDAR HD), téléchargées une fois avec l'outil prévu. Non versionnées, trop lourdes. |
 | `tools/` | Outils de préparation des données. |
+| `web/` | Le site : scène 3D (three.js) et interface. `web/data/` est généré par `tools/preparer_scene.py`. |
 | `tests/` | Tests (`python -m pytest`). |
 | `docs/adr/` | Notes de décision d'architecture. |
 
@@ -19,6 +20,21 @@ Site de suivi en direct de la Backyard de l'Hirondelle (forêt de Tronçais, 5 e
 3. Choisir le dossier `data/ign/` du dépôt, ou récupérer l'archive et la décompresser dedans.
 
 Les données IGN sont sous Licence Ouverte (Etalab 2.0) et doivent être créditées : « Source : IGN, Géoplateforme ».
+
+## Lancer le site en local
+
+1. Télécharger les données IGN (voir plus haut) dans `data/ign/`.
+2. Préparer la scène : `python tools/preparer_scene.py` (Python 3, numpy et Pillow).
+3. Servir le dossier `web/` : `python -m http.server 8000 --directory web`, puis ouvrir http://localhost:8000.
+
+Paramètres d'adresse utiles :
+
+| Paramètre | Effet |
+| --- | --- |
+| `?ambiance=jour` ou `nuit` | Force l'ambiance (sinon : nuit entre 22:00 et 6:00, heure de course). |
+| `?vitesse=60` | Vitesse de la simulation, en secondes de course par seconde (4 par défaut). |
+| `?t=24000` | Instant de départ de la simulation, en secondes depuis 17:00. |
+| `?fixe` | Coupe la rotation automatique de la caméra. |
 
 ## Contribuer
 
