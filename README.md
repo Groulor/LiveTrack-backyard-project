@@ -2,6 +2,24 @@
 
 Site de suivi en direct de la Backyard de l'Hirondelle (forêt de Tronçais, 5 et 6 juin 2027) : chaque coureur est suivi sur la boucle de 6,23 km grâce à son téléphone ou à sa montre, et le public voit la course en temps réel sur une carte 3D.
 
+## Ce que contient le dépôt
+
+| Dossier | Contenu |
+| --- | --- |
+| `data/parcours/` | Le tracé officiel de la boucle (GPX). |
+| `data/ign/` | Les données IGN de la zone (photo aérienne, altitudes LiDAR HD), téléchargées une fois avec l'outil prévu. Non versionnées, trop lourdes. |
+| `tools/` | Outils de préparation des données. |
+| `tests/` | Tests (`python -m pytest`). |
+| `docs/adr/` | Notes de décision d'architecture. |
+
+## Préparer les données IGN
+
+1. Ouvrir `tools/telecharger-donnees-ign.html` dans Chrome ou Edge (double-clic).
+2. Cliquer sur « Télécharger ». La page récupère la photo aérienne et les altitudes LiDAR HD de la zone auprès de la Géoplateforme de l'IGN.
+3. Choisir le dossier `data/ign/` du dépôt, ou récupérer l'archive et la décompresser dedans.
+
+Les données IGN sont sous Licence Ouverte (Etalab 2.0) et doivent être créditées : « Source : IGN, Géoplateforme ».
+
 ## Contribuer
 
 Voir [CONTRIBUTING.md](CONTRIBUTING.md) : une branche par sujet, des commits courts et complets, une pull request par étape.

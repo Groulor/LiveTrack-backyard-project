@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Données IGN · Backyard de l'Hirondelle</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#0a1016; --glass:rgba(30,40,52,.58); --line:rgba(220,235,255,.10); --ink:#eef3f8; --ink2:rgba(226,234,243,.66); --ink3:rgba(226,234,243,.42); --accent:#cdee70; --err:#ff8a7a; }
+  * { box-sizing:border-box }
+  body { margin:0; min-height:100vh; background:radial-gradient(ellipse at 30% 0%, #16222c, var(--bg) 60%); color:var(--ink); font:14px/1.5 Inter, system-ui, -apple-system, "Segoe UI", sans-serif; display:grid; place-items:center; padding:32px }
+  main { width:min(720px,100%); background:var(--glass); backdrop-filter:blur(28px); border:1px solid var(--line); border-radius:24px; padding:32px; box-shadow:inset 0 1px 0 rgba(255,255,255,.06), 0 22px 54px -30px rgba(0,0,0,.75) }
+  h1 { font-weight:400; font-size:30px; letter-spacing:-.025em; margin:0 0 6px }
+  h1 span { color:var(--ink2) }
+  p { color:var(--ink2); margin:0 0 14px }
+  .row { display:flex; gap:10px; flex-wrap:wrap; margin:22px 0 18px }
+  button { height:44px; padding:0 22px; border-radius:999px; border:1px solid var(--line); background:rgba(255,255,255,.06); color:var(--ink); font:500 14px/1 Inter, system-ui, "Segoe UI", sans-serif; cursor:pointer }
+  button.main { background:var(--accent); color:#16210a; border-color:transparent }
+  button:disabled { opacity:.4; cursor:default }
+  .bar { height:6px; border-radius:6px; background:rgba(255,255,255,.08); overflow:hidden }
+  .bar i { display:block; height:100%; width:0; background:var(--accent); transition:width .3s }
+  #etat { margin:10px 0 0; color:var(--ink2); font-variant-numeric:tabular-nums }
+  pre { margin:18px 0 0; max-height:260px; overflow:auto; padding:14px 16px; border-radius:18px; background:rgba(255,255,255,.045); border:1px solid rgba(255,255,255,.06); color:var(--ink3); font:12px/1.6 ui-monospace, Consolas, monospace; white-space:pre-wrap }
+  .ok { color:var(--accent) } .ko { color:var(--err) }
+  small { color:var(--ink3) }
+</style>
+</head>
+<body>
+<main>
+  <h1>Données IGN <span>de la boucle.</span></h1>
+  <p>Cette page télécharge, pour la zone de la course (environ 3,2 × 4,1 km autour de la boucle), la photo aérienne de l'IGN et les altitudes LiDAR HD : le sol (MNT) et la surface avec les arbres (MNS). Comptez une à deux minutes.</p>
+  <p><small>Données IGN sous Licence Ouverte Etalab 2.0 · Source : IGN, Géoplateforme.</small></p>
+  <div class="row">
+    <button class="main" id="go">Télécharger</button>
+    <button id="zip" disabled>Enregistrer l'archive</button>
+  </div>
+  <div class="bar"><i id="barre"></i></div>
+  <div id="etat">Prêt.</div>
+  <pre id="journal"></pre>
+</main>
+<script>
+// Emprise de la zone en Web Mercator (EPSG:3857) : lon 2.640 → 2.682, lat 46.633 → 46.670
+const BBOX = [293883.46, 5882374.72, 298558.87, 5888375.04];
+const WMS = 'https://data.geopf.fr/wms-r?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&STYLES=&CRS=EPSG:3857';
+
+// Chaque couche est découpée en tuiles : les serveurs WMS limitent la taille d'une image.
+const COUCHES = [
+  { nom: 'ortho', titre: 'Photo aérienne', couches: ['ORTHOIMAGERY.ORTHOPHOTOS'], format: 'image/jpeg', ext: 'jpg', cols: 4, rows: 5, w: 1024, h: 1051, obligatoire: true },
+  { nom: 'mnt', titre: 'Altitudes du sol (MNT)', couches: ['IGNF_LIDAR-HD_MNT_ELEVATION.ELEVATIONGRIDCOVERAGE.LAMB93', 'ELEVATION.ELEVATIONGRIDCOVERAGE.HIGHRES'], format: 'image/x-bil;bits=32', ext: 'bil', cols: 2, rows: 2, w: 1024, h: 1314, obligatoire: true },
+  { nom: 'mns', titre: 'Surface avec les arbres (MNS)', couches: ['IGNF_LIDAR-HD_MNS_ELEVATION.ELEVATIONGRIDCOVERAGE.LAMB93'], format: 'image/x-bil;bits=32', ext: 'bil', cols: 2, rows: 2, w: 1024, h: 1314, obligatoire: false },
+];
+
+const fichiers = new Map();   // nom → Blob
+let dossier = null;           // dossier choisi (File System Access API), si disponible
+const $ = (id) => document.getElementById(id);
+const log = (txt, cls) => { const s = document.createElement('div'); if (cls) s.className = cls; s.textContent = txt; $('journal').append(s); $('journal').scrollTop = 1e9; };
+
+function tuiles(c) {
+  const [x0, y0, x1, y1] = BBOX, dx = (x1 - x0) / c.cols, dy = (y1 - y0) / c.rows, out = [];
+  for (let r = 0; r < c.rows; r++) for (let k = 0; k < c.cols; k++) {
+    // r = 0 en haut de l'image (nord)
+    const bx0 = x0 + k * dx, bx1 = bx0 + dx, by1 = y1 - r * dy, by0 = by1 - dy;
+    out.push({ r, k, bbox: [bx0, by0, bx1, by1] });
+  }
+  return out;
+}
+
+async function recuperer(url, attendu) {
+  for (let essai = 1; essai <= 3; essai++) {
+    try {
+      const rep = await fetch(url);
+      const type = rep.headers.get('content-type') || '';
+      if (!rep.ok || /xml|html|json/.test(type)) {
+        const t = (await rep.text()).slice(0, 300).replace(/\s+/g, ' ');
+        throw new Error(`HTTP ${rep.status} · ${t}`);
+      }
+      const blob = await rep.blob();
+      if (attendu && blob.size !== attendu) throw new Error(`taille inattendue ${blob.size} au lieu de ${attendu}`);
+      return blob;
+    } catch (e) {
+      if (essai === 3) throw e;
+      await new Promise((r) => setTimeout(r, 800 * essai));
+    }
+  }
+}
+
+async function enregistrer(nom, blob) {
+  fichiers.set(nom, blob);
+  if (dossier) {
+    const h = await dossier.getFileHandle(nom, { create: true });
+    const w = await h.createWritable(); await w.write(blob); await w.close();
+  }
+}
+
+async function lancer() {
+  $('go').disabled = true;
+  if (window.showDirectoryPicker) {
+    try { dossier = await window.showDirectoryPicker({ id: 'hirondelle-ign', mode: 'readwrite' }); log(`Dossier choisi : ${dossier.name}`, 'ok'); }
+    catch { log("Pas de dossier choisi : les fichiers iront dans une archive à enregistrer à la fin."); }
+  }
+  const total = COUCHES.reduce((s, c) => s + c.cols * c.rows, 0);
+  let fait = 0;
+  const manifeste = { emprise_epsg3857: BBOX, crs: 'EPSG:3857', source: 'IGN, Géoplateforme (Licence Ouverte Etalab 2.0)', date: new Date().toISOString(), couches: {} };
+
+  for (const c of COUCHES) {
+    let reussie = null;
+    for (const couche of c.couches) {
+      log(`${c.titre} · essai avec ${couche}`);
+      try {
+        const liste = tuiles(c);
+        const files = [];
+        // 4 téléchargements en parallèle au plus, pour ménager le serveur
+        for (let i = 0; i < liste.length; i += 4) {
+          await Promise.all(liste.slice(i, i + 4).map(async (t) => {
+            const url = `${WMS}&LAYERS=${encodeURIComponent(couche)}&FORMAT=${encodeURIComponent(c.format)}&BBOX=${t.bbox.join(',')}&WIDTH=${c.w}&HEIGHT=${c.h}`;
+            const attendu = c.ext === 'bil' ? c.w * c.h * 4 : 0;
+            const blob = await recuperer(url, attendu);
+            const nom = `${c.nom}_${t.r}_${t.k}.${c.ext}`;
+            await enregistrer(nom, blob);
+            files.push(nom);
+            fait++; $('barre').style.width = `${(fait / total) * 100}%`; $('etat').textContent = `${fait} / ${total} tuiles`;
+          }));
+        }
+        reussie = couche;
+        manifeste.couches[c.nom] = { couche, format: c.format, cols: c.cols, rows: c.rows, largeur_tuile: c.w, hauteur_tuile: c.h, fichiers: files.sort() };
+        log(`${c.titre} : ${files.length} tuiles reçues`, 'ok');
+        break;
+      } catch (e) {
+        log(`${c.titre} : échec avec ${couche} · ${e.message}`, 'ko');
+      }
+    }
+    if (!reussie) {
+      if (c.obligatoire) { log(`${c.titre} : impossible à récupérer. Envoie-moi ce journal.`, 'ko'); }
+      fait += c.cols * c.rows;
+    }
+  }
+  await enregistrer('manifeste.json', new Blob([JSON.stringify(manifeste, null, 2)], { type: 'application/json' }));
+  $('barre').style.width = '100%';
+  $('etat').textContent = dossier ? `Terminé : ${fichiers.size} fichiers écrits dans « ${dossier.name} ».` : `Terminé : ${fichiers.size} fichiers. Clique sur « Enregistrer l'archive ».`;
+  log('Terminé.', 'ok');
+  $('zip').disabled = false;
+  if (!dossier) archiver();
+}
+
+async function archiver() {
+  if (!window.JSZip) {
+    await new Promise((ok, ko) => { const s = document.createElement('script'); s.src = 'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js'; s.onload = ok; s.onerror = ko; document.head.append(s); });
+  }
+  const zip = new JSZip();
+  for (const [nom, blob] of fichiers) zip.file(nom, blob);
+  const out = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(out); a.download = 'donnees-ign-hirondelle.zip'; a.click();
+  log(`Archive enregistrée (${(out.size / 1e6).toFixed(1)} Mo).`, 'ok');
+}
+
+$('go').onclick = () => lancer().catch((e) => log(`Erreur : ${e.message}`, 'ko'));
+$('zip').onclick = () => archiver().catch((e) => log(`Erreur : ${e.message}`, 'ko'));
+</script>
+</body>
+</html>
