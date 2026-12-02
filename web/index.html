@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0a1016">
+<title>Suivi en direct · Backyard de l'Hirondelle</title>
+<link rel="stylesheet" href="css/style.css">
+<link rel="preload" href="fonts/inter-latin-300-normal.woff2" as="font" type="font/woff2" crossorigin>
+<script type="importmap">
+{ "imports": { "three": "./vendor/three/three.module.js", "three/addons/": "./vendor/three/addons/" } }
+</script>
+</head>
+<body>
+<div id="scene" aria-label="Carte 3D de la boucle"></div>
+<div class="voile"></div>
+<div class="grain"></div>
+<div id="etiquettes"><svg aria-hidden="true"><path id="liaison" fill="none" stroke="rgba(238,243,248,.55)" stroke-width="1"/><circle id="liaison-bout" r="2.5" fill="#eef3f8"/></svg></div>
+
+<header class="entete">
+  <div class="marque">
+    <img src="img/logo-hirondelle.png" alt="">
+    <div><b>Backyard de l'Hirondelle</b><div class="direct"><i></i>En direct · <span class="num" id="horloge">--:--</span></div></div>
+  </div>
+  <div class="espace"></div>
+  <div class="segment verre" role="tablist" aria-label="Vue">
+    <span class="curseur" id="curseur"></span>
+    <button role="tab" aria-selected="true" data-vue="carte">Carte</button>
+    <button role="tab" aria-selected="false" data-vue="classement">Classement</button>
+  </div>
+  <div class="espace"></div>
+  <div class="pilule verre meteo"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></svg>14° <span>Nuit claire</span></div>
+  <button class="rond verre" id="ambiance" aria-label="Changer d'ambiance (jour ou nuit)"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></button>
+</header>
+
+<section class="titre">
+  <h1>Boucle <span class="num" id="boucle">7</span> <span>sur 20.</span></h1>
+  <p id="resume">— coureurs en lice</p>
+</section>
+
+<section class="cloche verre" aria-label="Prochaine cloche">
+  <div class="jauge" id="jauge"></div>
+  <div><div class="etiquette">Prochaine cloche</div><div class="compte num" id="compte">--:--</div><small id="prochain">Départ de la boucle 8</small></div>
+</section>
+
+<aside class="fiche verre" id="fiche" aria-live="polite">
+  <div class="tete">
+    <div class="avatar" id="fiche-avatar"></div>
+    <div style="flex:1;min-width:0"><h2 id="fiche-nom">—</h2><div class="sous" id="fiche-sous">—</div></div>
+    <span class="statut" id="fiche-statut"><i></i><span></span></span>
+  </div>
+  <div class="retour"><span class="grand num" id="fiche-retour">--:--</span><span id="fiche-retour-libelle">retour estimé</span></div>
+  <div class="ecart" id="fiche-ecart"></div>
+  <div class="profil tuile"><svg id="fiche-profil" viewBox="0 0 300 64" preserveAspectRatio="none"></svg><div class="axes"><span>Corral</span><span>Altitude de la boucle</span><span>6,23 km</span></div></div>
+  <div class="chiffres">
+    <div class="tuile"><b class="num" id="fiche-boucles">—</b><small>boucles</small></div>
+    <div class="tuile"><b class="num" id="fiche-km">—</b><small>km</small></div>
+    <div class="tuile"><b class="num" id="fiche-record">—</b><small>meilleur tour</small></div>
+  </div>
+</aside>
+
+<aside class="classement verre-fort" id="classement" aria-label="Classement">
+  <h2>Classement</h2>
+  <label class="recherche"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" style="opacity:.6"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input id="recherche" type="search" placeholder="Nom ou dossard" aria-label="Rechercher un coureur"></label>
+  <div class="liste" id="liste"></div>
+</aside>
+
+<nav class="suivis verre" id="suivis" aria-label="Coureurs suivis"></nav>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
