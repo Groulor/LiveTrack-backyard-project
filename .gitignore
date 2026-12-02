@@ -1,0 +1,21 @@
+# Données IGN téléchargées (lourdes, régénérables avec tools/telecharger-donnees-ign.html)
+data/ign/*
+!data/ign/.gitkeep
+
+# Environnement et secrets
+.env
+.env.*
+*.key
+
+# Dépendances et fichiers générés
+node_modules/
+dist/
+build/
+__pycache__/
+*.pyc
+.cache/
+
+# Systèmes
+.DS_Store
+Thumbs.db
+desktop.ini
