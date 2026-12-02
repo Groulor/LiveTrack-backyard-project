@@ -19,3 +19,6 @@ __pycache__/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Fichiers de la scène 3D générés par tools/preparer_scene.py
+web/data/
