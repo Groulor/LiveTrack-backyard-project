@@ -36,3 +36,27 @@ def test_grilles_completes(scene):
         h = np.fromfile(RACINE / "web" / "data" / g["fichier"], dtype="<f4")
         assert h.size == g["colonnes"] * g["lignes"]
         assert np.isfinite(h).all()
+
+
+def test_arbres(scene):
+    a = np.fromfile(RACINE / "web" / "data" / scene["arbres"]["fichier"], dtype="<f4").reshape(-1, 8)
+    assert len(a) == scene["arbres"]["nombre"] > 10_000          # la boucle traverse la forêt de Tronçais
+    assert (a[:, 3] > 4).all() and (a[:, 3] <= 30).all()          # hauteurs en mètres
+    assert (a[:, 5:] >= 0).all() and (a[:, 5:] <= 1).all()        # couleurs normalisées
+
+
+def test_batiments(scene):
+    b = json.loads((RACINE / "web" / "data" / scene["batiments"]["fichier"]).read_text(encoding="utf-8"))
+    assert len(b) == scene["batiments"]["nombre"]
+    assert 50 < len(b) < 2000
+    for x, z, sol, longueur, largeur, angle, hauteur, *couleur in b:
+        assert abs(x) < scene["largeur_m"] / 2 and abs(z) < scene["hauteur_m"] / 2
+        assert 0 < largeur <= longueur + 2 and 3 <= hauteur <= 12
+
+
+def test_masques(scene):
+    from PIL import Image
+    m = np.asarray(Image.open(RACINE / "web" / "data" / scene["textures"]["masques"]))
+    eau = m[..., 1] > 128
+    assert 0.002 < eau.mean() < 0.1                                # quelques étangs, pas plus
+    assert m[..., 0][eau].mean() < 10                              # pas de végétation sur l'eau
