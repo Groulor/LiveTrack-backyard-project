@@ -55,6 +55,10 @@ export class Scene3D {
       fetch(this.base + d.batiments.fichier).then((r) => r.json()),
     ]);
     this.grille = { ...grille, hauteurs };
+    if (d.paysage) {
+      const [solLarge, orthoLarge] = await Promise.all([binaire(d.paysage.fichier), this.texture(this.base + d.paysage.ortho, true)]);
+      this.paysage = { ...d.paysage, hauteurs: solLarge, ortho: orthoLarge };
+    }
     this.creerMonde(ortho, masques, arbres, maisons);
     this.creerTrace();
     this.creerCoureurs();
@@ -134,13 +138,14 @@ export class Scene3D {
   // Monde miniature : sol photo étalonné, forêt plantée arbre par arbre, maisons, eau, soleil et ombres portées
   creerMonde(ortho, masques, arbres, maisons) {
     const { d } = this, b = this.maillageSol();
-    // Fondu des bords dans le fond, appliqué à tous les matériaux du monde
-    const [bx0, bx1, bz0, bz1] = b.limites;
+    // Fondu des bords dans le fond, appliqué à tous les matériaux du monde : au bord du paysage élargi s'il existe
+    const [bx0, bx1, bz0, bz1] = this.paysage
+      ? [-this.paysage.largeur_m / 2, this.paysage.largeur_m / 2, -this.paysage.hauteur_m / 2, this.paysage.hauteur_m / 2] : b.limites;
     this.uniformsMonde = { uTemps: { value: 0 }, uCielEau: { value: new THREE.Vector3(0.09, 0.14, 0.19) } };
     this.uniformsBord = {
       uCentreBord: { value: new THREE.Vector2((bx0 + bx1) / 2, (bz0 + bz1) / 2) },
       uDemi: { value: new THREE.Vector2((bx1 - bx0) / 2 - 60, (bz1 - bz0) / 2 - 60) },
-      uMarge: { value: 650 }, uFondBord: { value: new THREE.Color() },
+      uMarge: { value: this.paysage ? 2600 : 650 }, uFondBord: { value: new THREE.Color() },
     };
     const renderer = this.renderer;
     renderer.shadowMap.enabled = true;
@@ -164,6 +169,10 @@ export class Scene3D {
         c = mix(c, vec3(0.075, 0.12, 0.035), ombrePhoto * 0.8);
         // Sous-bois : vert très sombre entre les houppiers
         c = mix(c, vec3(0.018, 0.035, 0.014), smoothstep(0.08, 0.3, veg) * 0.9);
+        // Routes et chemins de la BD TOPO : goudron, empierré, terre
+        float route = texture2D(uMasques, vMapUv).b;
+        vec3 teinteRoute = route > 0.8 ? vec3(0.11, 0.11, 0.115) : route > 0.45 ? vec3(0.40, 0.36, 0.29) : vec3(0.27, 0.21, 0.15);
+        c = mix(c, teinteRoute, smoothstep(0.12, 0.3, route) * 0.85);
         // Eau libre : sombre, lisse, avec le reflet du ciel en incidence rasante
         eauMasque = texture2D(uMasques, vMapUv).g;
         c = mix(c, vec3(0.006, 0.022, 0.03), eauMasque);
@@ -175,7 +184,7 @@ export class Scene3D {
             vec2 p = vMondeXZ * 0.07; float t = uTemps;
             vec2 dn = vec2(sin(p.x * 1.7 + t * 0.9 + sin(p.y * 1.3 + t * 0.5)), cos(p.y * 1.9 - t * 0.7 + sin(p.x * 1.1 - t * 0.3)))
                     + 0.5 * vec2(sin(p.x * 4.3 - t * 1.6 + p.y * 2.1), cos(p.y * 3.7 + t * 1.3 - p.x * 1.7));
-            normal = normalize(normal + eauMasque * (viewMatrix * vec4(dn.x, 0.0, dn.y, 0.0)).xyz * 0.14);
+            normal = normalize(normal + eauMasque * (viewMatrix * vec4(dn.x, 0.0, dn.y, 0.0)).xyz * 0.14 * (1.0 - smoothstep(1200.0, 3500.0, length(vViewPosition))));
           }`)
         .replace('void main() {', 'uniform sampler2D uMasques; uniform float uTemps; uniform vec3 uCielEau;\nvoid main() {\n float eauMasque = 0.0;');
     };
@@ -183,45 +192,58 @@ export class Scene3D {
     terrain.receiveShadow = true;
     this.terrain = terrain;
     this.scene.add(terrain);
+    if (this.paysage) this.creerPaysage(b.limites);
 
-    // Forêt : un houppier par arbre repéré dans le LiDAR, teinté avec sa vraie couleur sur la photo
-    const [x0, x1, z0, z1] = b.limites, n = arbres.length / 8;
-    const garder = [];
+    // Forêt : un houppier par arbre repéré dans le LiDAR, teinté avec sa vraie couleur sur la photo.
+    // Feuillus en boule irrégulière, conifères en cône (zones de conifères de la BD TOPO).
+    const [x0, x1, z0, z1] = b.limites, colonnes = d.arbres.colonnes.length, n = arbres.length / colonnes;
+    const feuillus = [], coniferes = [];
     for (let k = 0; k < n; k++) {
-      const x = arbres[k * 8], z = arbres[k * 8 + 1];
-      if (x > x0 + 4 && x < x1 - 4 && z > z0 + 4 && z < z1 - 4) garder.push(k);
+      const a = arbres.subarray(k * colonnes, (k + 1) * colonnes);
+      if (a[0] > x0 + 4 && a[0] < x1 - 4 && a[1] > z0 + 4 && a[1] < z1 - 4) (a[8] > 0.5 ? coniferes : feuillus).push(a);
     }
-    const forme = new THREE.IcosahedronGeometry(1, 1);
-    const pos = forme.attributes.position;
+    const boule = new THREE.IcosahedronGeometry(1, 1);
+    const pos = boule.attributes.position;
     for (let k = 0; k < pos.count; k++) {          // houppier un peu aplati et irrégulier
       const x = pos.getX(k), y = pos.getY(k), z = pos.getZ(k);
       const bosse = 1 + 0.12 * Math.sin(x * 5.1 + z * 3.7) * Math.cos(y * 4.3);
       pos.setXYZ(k, x * bosse, (y > 0 ? y * 0.85 : y * 0.45) * bosse, z * bosse);
     }
-    forme.computeVertexNormals();
-    const mat = new THREE.MeshStandardMaterial({ roughness: 0.92, metalness: 0, flatShading: false });
-    mat.onBeforeCompile = (sh) => this.fondreBords(sh);
-    const foret = new THREE.InstancedMesh(forme, mat, garder.length);
-    const m = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler(), p = new THREE.Vector3(), sc = new THREE.Vector3(), c = new THREE.Color();
+    boule.computeVertexNormals();
+    const cone = new THREE.ConeGeometry(1, 1, 7, 1).translate(0, 0.5, 0);
     let graine = 1;
     const alea = () => ((graine = (graine * 16807) % 2147483647) / 2147483647);
-    garder.forEach((k, idx) => {
-      const a = arbres.subarray(k * 8, k * 8 + 8);
+    const planter = (liste, forme, placer, teinte) => {
+      const mat = new THREE.MeshStandardMaterial({ roughness: 0.92, metalness: 0 });
+      mat.onBeforeCompile = (sh) => this.fondreBords(sh);
+      const instances = new THREE.InstancedMesh(forme, mat, liste.length);
+      const m = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler(), p = new THREE.Vector3(), sc = new THREE.Vector3(), c = new THREE.Color();
+      liste.forEach((a, idx) => {
+        e.set(0, alea() * 6.28, 0); q.setFromEuler(e);
+        placer(a, p, sc);
+        instances.setMatrixAt(idx, m.compose(p, q, sc));
+        // Couleur réelle, saturée et poussée vers des verts de fin de printemps
+        c.setRGB(a[5], a[6], a[7], THREE.SRGBColorSpace);
+        const l = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+        c.setRGB(Math.max(0, l + (c.r - l) * 1.6) * teinte[0], Math.max(0, l + (c.g - l) * 1.6) * teinte[1], Math.max(0, l + (c.b - l) * 1.6) * teinte[2]);
+        c.multiplyScalar(1.5 * (0.85 + alea() * 0.3));
+        instances.setColorAt(idx, c);
+      });
+      instances.castShadow = true; instances.receiveShadow = true;
+      this.scene.add(instances);
+      return instances;
+    };
+    const solY = (a) => (a[2] - d.altitude_min) * this.exag;
+    planter(feuillus, boule, (a, p, sc) => {
       const h = a[3] * 1.35, r = a[4] * 1.1;
-      p.set(a[0], (a[2] - d.altitude_min) * this.exag + h - r * 0.7, a[1]);
-      e.set(0, alea() * 6.28, 0); q.setFromEuler(e);
+      p.set(a[0], solY(a) + h - r * 0.7, a[1]);
       sc.set(r * (0.9 + alea() * 0.2), r * (0.9 + alea() * 0.3), r * (0.9 + alea() * 0.2));
-      foret.setMatrixAt(idx, m.compose(p, q, sc));
-      // Couleur réelle, saturée et poussée vers des verts de fin de printemps
-      c.setRGB(a[5], a[6], a[7], THREE.SRGBColorSpace);
-      const l = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
-      c.setRGB(Math.max(0, l + (c.r - l) * 1.6) * 0.95, Math.max(0, l + (c.g - l) * 1.6) * 1.12, Math.max(0, l + (c.b - l) * 1.6) * 0.7);
-      c.multiplyScalar(1.5 * (0.85 + alea() * 0.3));
-      foret.setColorAt(idx, c);
-    });
-    foret.castShadow = true; foret.receiveShadow = true;
-    this.scene.add(foret);
-    this.foret = foret;
+    }, [0.95, 1.12, 0.7]);
+    planter(coniferes, cone, (a, p, sc) => {
+      const h = a[3] * 1.35, r = a[4] * 0.62;
+      p.set(a[0], solY(a) + h * 0.22, a[1]);
+      sc.set(r, h * 0.82, r);
+    }, [0.8, 1.0, 0.85]);
 
     this.creerMaisons(maisons);
 
@@ -237,6 +259,48 @@ export class Scene3D {
     this.soleil = soleil;
     this.ciel = new THREE.HemisphereLight(0xffffff, 0x000000, 1);
     this.scene.add(soleil, soleil.target, this.ciel);
+  }
+
+  // Paysage élargi autour de la zone : relief et photo en basse définition, troué là où la zone détaillée le recouvre
+  creerPaysage([x0, x1, z0, z1]) {
+    const { d } = this, p = this.paysage, { colonnes, lignes, hauteurs } = p;
+    const pas = this.mobile ? 2 : 1, nc = Math.floor((colonnes - 1) / pas) + 1, nl = Math.floor((lignes - 1) / pas) + 1;
+    const positions = new Float32Array(nc * nl * 3), uvs = new Float32Array(nc * nl * 2), index = [];
+    const dedans = (x, z) => x > x0 + 30 && x < x1 - 30 && z > z0 + 30 && z < z1 - 30;
+    for (let j = 0; j < nl; j++) for (let i = 0; i < nc; i++) {
+      const ci = Math.min(colonnes - 1, i * pas), lj = Math.min(lignes - 1, j * pas), k = j * nc + i;
+      const x = (ci / (colonnes - 1) - 0.5) * p.largeur_m, z = (lj / (lignes - 1) - 0.5) * p.hauteur_m;
+      // Légèrement sous la zone détaillée, pour qu'elle passe toujours devant au raccord
+      positions.set([x, (hauteurs[lj * colonnes + ci] - d.altitude_min) * this.exag - 4, z], k * 3);
+      uvs.set([ci / (colonnes - 1), 1 - lj / (lignes - 1)], k * 2);
+    }
+    for (let j = 0; j < nl - 1; j++) for (let i = 0; i < nc - 1; i++) {
+      const k = j * nc + i, coins = [k, k + 1, k + nc, k + nc + 1];
+      if (coins.every((q) => dedans(positions[q * 3], positions[q * 3 + 2]))) continue;
+      index.push(k, k + nc, k + 1, k + 1, k + nc, k + nc + 1);
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    geo.setIndex(index);
+    geo.computeVertexNormals();
+    const mat = new THREE.MeshStandardMaterial({ map: p.ortho, roughness: 1, metalness: 0 });
+    mat.onBeforeCompile = (sh) => {
+      this.fondreBords(sh);
+      // Même étalonnage que la zone détaillée ; la forêt prend la teinte des houppiers vus de dessus
+      sh.fragmentShader = sh.fragmentShader.replace('#include <map_fragment>', /* glsl */`
+        vec3 o = texture2D(map, vMapUv).rgb;
+        float l = dot(o, vec3(0.2126, 0.7152, 0.0722));
+        vec3 c = max(mix(vec3(l), o, 1.25), 0.0);
+        float foret = (1.0 - smoothstep(0.035, 0.07, l)) * step(o.r, o.g);
+        float paille = smoothstep(0.0, 0.08, o.r - o.g * 0.92) * (1.0 - foret);
+        c = mix(c * vec3(0.92, 1.06, 0.82), mix(c, vec3(l) * vec3(0.78, 1.08, 0.52), 0.6), paille);
+        vec3 houppiers = max(vec3(l) + (o - vec3(l)) * 1.6, 0.0) * vec3(0.95, 1.12, 0.7) * 1.5;
+        c = mix(c * 1.25, houppiers, foret);
+        diffuseColor.rgb *= c;`);
+    };
+    const paysage = new THREE.Mesh(geo, mat);
+    this.scene.add(paysage);
   }
 
   // Applique une lumière de la vue « monde » : jour, soir ou nuit
@@ -274,33 +338,44 @@ export class Scene3D {
         #include <opaque_fragment>`);
   }
 
-  // Maisons : murs clairs et toits à deux pans dans la couleur relevée sur la photo
+  // Maisons : murs clairs ; toit à deux pans sur les emprises rectangulaires, toit plat sinon, dans la couleur de la photo
   creerMaisons(liste) {
-    const { d } = this, positions = [], couleurs = [], index = [];
+    const positions = [], couleurs = [], index = [];
     const ajouter = (sommets, faces, couleur) => {
       const k0 = positions.length / 3;
       sommets.forEach((p) => { positions.push(...p); couleurs.push(...couleur); });
       faces.forEach((f) => index.push(...f.map((i) => i + k0)));
     };
+    const ECHELLE = 1.25;                            // un peu plus hautes que nature, pour se lire dans la maquette
     const c = new THREE.Color();
-    for (const [x, z, sol, L, l, angle, h, r, v, b] of liste) {
-      const ax = Math.cos(angle), az = Math.sin(angle);
-      const P = (u, w, y) => [x + u * ax - w * az, y, z + u * az + w * ax];
-      const y0 = (sol - d.altitude_min) * this.exag - 2, hm = Math.max(3.5, h * 0.62) * 1.25, y1 = y0 + 2 + hm, yf = y1 + Math.min(l * 0.42, 5.5) * 1.25;
-      const a = L / 2, w = l / 2, deborde = 0.6;
-      c.setRGB(0.80, 0.74, 0.64, THREE.SRGBColorSpace);
-      const mur = [c.r, c.g, c.b];
-      // Murs (4 faces)
-      ajouter([P(-a, -w, y0), P(a, -w, y0), P(a, -w, y1), P(-a, -w, y1), P(a, w, y0), P(-a, w, y0), P(-a, w, y1), P(a, w, y1)],
-        [[0, 2, 1], [0, 3, 2], [4, 6, 5], [4, 7, 6], [1, 7, 4], [1, 2, 7], [5, 3, 0], [5, 6, 3]], mur);
-      // Pignons
-      ajouter([P(a, -w, y1), P(a, w, y1), P(a, 0, yf), P(-a, w, y1), P(-a, -w, y1), P(-a, 0, yf)], [[0, 2, 1], [3, 5, 4]], mur);
-      // Toit : couleur de la photo, un peu plus franche
-      c.setRGB(r, v, b, THREE.SRGBColorSpace);
-      const lt = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
-      const toit = [Math.max(0, lt + (c.r - lt) * 1.5) * 1.1, Math.max(0, lt + (c.g - lt) * 1.5) * 1.1, Math.max(0, lt + (c.b - lt) * 1.5) * 1.1];
-      const A = a + deborde, W = w + deborde, yb = y1 - deborde * 0.8;
-      ajouter([P(-A, -W, yb), P(A, -W, yb), P(A, 0, yf), P(-A, 0, yf), P(A, W, yb), P(-A, W, yb)], [[0, 2, 1], [0, 3, 2], [4, 2, 3], [4, 3, 5]], toit);
+    const teinte = (r, v, b) => { c.setRGB(r, v, b, THREE.SRGBColorSpace); return [c.r, c.g, c.b]; };
+    const MURS = { 'Eglise': teinte(0.82, 0.78, 0.70), 'Château': teinte(0.84, 0.80, 0.72), 'Industriel, agricole ou commercial': teinte(0.62, 0.58, 0.52), 'Serre': teinte(0.85, 0.9, 0.92) };
+    const murDefaut = teinte(0.80, 0.74, 0.64);
+    for (const bat of liste) {
+      const mur = MURS[bat.nature] ?? murDefaut;
+      const toitPhoto = teinte(...bat.toit), lt = 0.2126 * toitPhoto[0] + 0.7152 * toitPhoto[1] + 0.0722 * toitPhoto[2];
+      const toit = toitPhoto.map((v) => Math.max(0, lt + (v - lt) * 1.5) * 1.1);
+      const y0 = Math.min(...bat.contour.map(([x, z]) => this.altitude(x, z))) - 2;
+      const base = y0 + 2, y1 = base + bat.mur * ECHELLE, yf = base + bat.faite * ECHELLE;
+      if (bat.rectangle && yf > y1 + 0.5) {
+        const [x, z, L, l, angle] = bat.rectangle, ax = Math.cos(angle), az = Math.sin(angle);
+        const P = (u, w, y) => [x + u * ax - w * az, y, z + u * az + w * ax];
+        const a = L / 2, w = l / 2, deborde = 0.6;
+        ajouter([P(-a, -w, y0), P(a, -w, y0), P(a, -w, y1), P(-a, -w, y1), P(a, w, y0), P(-a, w, y0), P(-a, w, y1), P(a, w, y1)],
+          [[0, 2, 1], [0, 3, 2], [4, 6, 5], [4, 7, 6], [1, 7, 4], [1, 2, 7], [5, 3, 0], [5, 6, 3]], mur);
+        ajouter([P(a, -w, y1), P(a, w, y1), P(a, 0, yf), P(-a, w, y1), P(-a, -w, y1), P(-a, 0, yf)], [[0, 2, 1], [3, 5, 4]], mur);
+        const A = a + deborde, W = w + deborde, yb = y1 - deborde * (yf - y1) / w;
+        ajouter([P(-A, -W, yb), P(A, -W, yb), P(A, 0, yf), P(-A, 0, yf), P(A, W, yb), P(-A, W, yb)], [[0, 2, 1], [0, 3, 2], [4, 2, 3], [4, 3, 5]], toit);
+      } else {
+        // Emprise quelconque : murs le long du contour, toit plat triangulé
+        const pts = bat.contour, nb = pts.length;
+        pts.forEach(([xa, za], k) => {
+          const [xb, zb] = pts[(k + 1) % nb];
+          ajouter([[xa, y0, za], [xb, y0, zb], [xb, y1, zb], [xa, y1, za]], [[0, 2, 1], [0, 3, 2]], mur);
+        });
+        const faces = THREE.ShapeUtils.triangulateShape(pts.map(([x, z]) => new THREE.Vector2(x, z)), []);
+        ajouter(pts.map(([x, z]) => [x, y1, z]), faces, toit);
+      }
     }
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
@@ -317,8 +392,10 @@ export class Scene3D {
     const lueurs = [], tailles = [];
     let graine = 3;
     const alea = () => ((graine = (graine * 16807) % 2147483647) / 2147483647);
-    for (const [x, z, sol, L, l, angle] of liste) {
-      const ax = Math.cos(angle), az = Math.sin(angle), y = (sol - d.altitude_min) * this.exag + 4;
+    for (const bat of liste) {
+      if (!bat.rectangle || (bat.nature && bat.nature !== 'Indifférenciée')) continue;   // seulement les maisons
+      const [x, z, L, l, angle] = bat.rectangle;
+      const ax = Math.cos(angle), az = Math.sin(angle), y = this.altitude(x, z) + 4;
       const nb = L > 14 ? 2 : 1;
       for (let k = 0; k < nb; k++) {
         if (alea() < 0.25) continue;                    // toutes les maisons ne sont pas éveillées
@@ -327,7 +404,7 @@ export class Scene3D {
       }
     }
     const depart = this.d.trace.points[0];
-    lueurs.push(depart[0], (depart[2] - d.altitude_min) * this.exag + 12, depart[1]); tailles.push(260);
+    lueurs.push(depart[0], this.altitude(depart[0], depart[1]) + 12, depart[1]); tailles.push(260);
     const gl = new THREE.BufferGeometry();
     gl.setAttribute('position', new THREE.Float32BufferAttribute(lueurs, 3));
     gl.setAttribute('aTaille', new THREE.Float32BufferAttribute(tailles, 1));

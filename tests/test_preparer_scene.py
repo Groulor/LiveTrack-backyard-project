@@ -39,19 +39,24 @@ def test_grilles_completes(scene):
 
 
 def test_arbres(scene):
-    a = np.fromfile(RACINE / "web" / "data" / scene["arbres"]["fichier"], dtype="<f4").reshape(-1, 8)
+    a = np.fromfile(RACINE / "web" / "data" / scene["arbres"]["fichier"], dtype="<f4").reshape(-1, len(scene["arbres"]["colonnes"]))
     assert len(a) == scene["arbres"]["nombre"] > 10_000          # la boucle traverse la forêt de Tronçais
     assert (a[:, 3] > 4).all() and (a[:, 3] <= 30).all()          # hauteurs en mètres
-    assert (a[:, 5:] >= 0).all() and (a[:, 5:] <= 1).all()        # couleurs normalisées
+    assert (a[:, 5:8] >= 0).all() and (a[:, 5:8] <= 1).all()      # couleurs normalisées
+    assert set(np.unique(a[:, 8])) <= {0, 1}                       # feuillu ou conifère
 
 
 def test_batiments(scene):
     b = json.loads((RACINE / "web" / "data" / scene["batiments"]["fichier"]).read_text(encoding="utf-8"))
     assert len(b) == scene["batiments"]["nombre"]
     assert 50 < len(b) < 2000
-    for x, z, sol, longueur, largeur, angle, hauteur, *couleur in b:
-        assert abs(x) < scene["largeur_m"] / 2 and abs(z) < scene["hauteur_m"] / 2
-        assert 0 < largeur <= longueur + 2 and 3 <= hauteur <= 12
+    for bat in b:
+        assert len(bat["contour"]) >= 3
+        assert 1 <= bat["mur"] <= bat["faite"] <= 40
+        assert 150 < bat["sol"] < 400
+        if bat["rectangle"]:
+            _, _, longueur, largeur, _ = bat["rectangle"]
+            assert 0 < largeur <= longueur + 0.5
 
 
 def test_masques(scene):

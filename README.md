@@ -7,7 +7,7 @@ Site de suivi en direct de la Backyard de l'Hirondelle (forêt de Tronçais, 5 e
 | Dossier | Contenu |
 | --- | --- |
 | `data/parcours/` | Le tracé officiel de la boucle (GPX). |
-| `data/ign/` | Les données IGN de la zone (photo aérienne, altitudes LiDAR HD), téléchargées une fois avec l'outil prévu. Non versionnées, trop lourdes. |
+| `data/ign/` | Les données IGN de la zone (photo aérienne, altitudes LiDAR HD, BD TOPO), téléchargées une fois avec l'outil prévu. Non versionnées, trop lourdes. |
 | `tools/` | Outils de préparation des données. |
 | `web/` | Le site : scène 3D (three.js) et interface. `web/data/` est généré par `tools/preparer_scene.py`. |
 | `tests/` | Tests (`python -m pytest`). |
@@ -16,8 +16,12 @@ Site de suivi en direct de la Backyard de l'Hirondelle (forêt de Tronçais, 5 e
 ## Préparer les données IGN
 
 1. Ouvrir `tools/telecharger-donnees-ign.html` dans Chrome ou Edge (double-clic).
-2. Cliquer sur « Télécharger ». La page récupère la photo aérienne et les altitudes LiDAR HD de la zone auprès de la Géoplateforme de l'IGN.
+2. Cliquer sur « Tout télécharger ». La page récupère auprès de la Géoplateforme de l'IGN :
+   - la photo aérienne et les altitudes LiDAR HD de la zone (décrites dans `manifeste.json`) ;
+   - les compléments (décrits dans `complements.json`) : la BD TOPO de la zone (bâtiments, routes et chemins, plans d'eau, cours d'eau, zones de végétation) et un paysage élargi en basse définition.
 3. Choisir le dossier `data/ign/` du dépôt, ou récupérer l'archive et la décompresser dedans.
+
+Si les données de base sont déjà là, « Seulement les compléments » ne télécharge que la BD TOPO et le paysage élargi.
 
 Les données IGN sont sous Licence Ouverte (Etalab 2.0) et doivent être créditées : « Source : IGN, Géoplateforme ».
 
