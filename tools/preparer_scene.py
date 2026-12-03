@@ -6,9 +6,13 @@ Entrées :
 
 Sorties (web/data/, régénérables, non versionnées) :
   ortho_4k.jpg, ortho_2k.jpg   photo aérienne assemblée (ordinateur, téléphone)
-  relief_2k.webp                R : normale X, G : normale Y, B : hauteur de végétation (0 à 30 m)
-  terrain_hd.bin, terrain_sd.bin  grilles d'altitude (float32, en mètres)
-  scene.json                   dimensions, grilles, tracé et repères kilométriques
+  masques_2k.webp               R : hauteur de végétation (0 à 30 m), G : eau libre
+  sol_hd.bin, sol_sd.bin       grilles d'altitude du sol nu (float32, en mètres)
+  arbres.bin                   un houppier par arbre repéré dans le LiDAR (float32, 8 colonnes)
+  batiments.json               bâtiments repérés (rectangle orienté, hauteur, couleur du toit)
+  scene.json                   dimensions, grilles, tracé et description des fichiers ci-dessus
+
+Dépendances : numpy, Pillow, scipy.
 
 Usage : python tools/preparer_scene.py
 """
@@ -19,6 +23,7 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
+from scipy import ndimage as ndi
 
 RACINE = Path(__file__).resolve().parent.parent
 IGN = RACINE / "data" / "ign"
@@ -76,6 +81,94 @@ def reduire(a, forme):
     return np.asarray(img.resize((forme[1], forme[0]), Image.BOX), dtype=np.float32)
 
 
+def max_local(a, rayon):
+    """Maximum sur une fenêtre carrée de côté 2 * rayon + 1."""
+    p = np.pad(a, rayon, mode="edge")
+    m = a.copy()
+    for dy in range(2 * rayon + 1):
+        for dx in range(2 * rayon + 1):
+            np.maximum(m, p[dy:dy + a.shape[0], dx:dx + a.shape[1]], out=m)
+    return m
+
+
+def arbres(vegetation, mnt, ortho, pas_x, pas_z, largeur_m, hauteur_m, graine=7):
+    """Repère les houppiers dans le modèle de hauteur de végétation : un arbre par sommet local de plus de 4 m.
+
+    Renvoie un tableau (n, 8) : x, z, altitude du sol, hauteur, rayon du houppier (mètres),
+    puis la couleur moyenne du houppier sur la photo aérienne (r, v, b entre 0 et 1).
+    """
+    lisse = flou(vegetation, 1)
+    sommet = (lisse >= max_local(lisse, 2)) & (lisse > 4)
+    j, i = np.nonzero(sommet)
+    h = lisse[j, i]
+    # Rayon du houppier : distance au plus proche sommet voisin, bornée (chênes de futaie : 3 à 8 m)
+    x = (i + 0.5) * pas_x - largeur_m / 2
+    z = (j + 0.5) * pas_z - hauteur_m / 2
+    rng = np.random.default_rng(graine)
+    rayon = np.clip(2.6 + 0.22 * h, 3.0, 8.0) * rng.uniform(0.85, 1.15, h.size)
+    oh, ow = ortho.shape[:2]
+    photo = ortho.astype(np.float32) / 255
+    oj = np.clip(((j + 0.5) / vegetation.shape[0] * oh).astype(int), 0, oh - 1)
+    oi = np.clip(((i + 0.5) / vegetation.shape[1] * ow).astype(int), 0, ow - 1)
+    couleur = sum(photo[np.clip(oj + dy, 0, oh - 1), np.clip(oi + dx, 0, ow - 1)] for dy in (-2, 0, 2) for dx in (-2, 0, 2)) / 9
+    return np.column_stack([x, z, mnt[j, i], h, rayon, couleur]).astype("<f4")
+
+
+def eau_libre(photo):
+    """Étangs et mares : zones sombres, bleutées et sans aucune texture sur la photo (au moins 600 m²)."""
+    lum = photo.mean(axis=2)
+    moyenne = ndi.uniform_filter(lum, 7)
+    ecart = np.sqrt(np.maximum(ndi.uniform_filter(lum * lum, 7) - moyenne ** 2, 0))
+    eau = (ndi.uniform_filter(lum, 5) < 0.24) & (ecart < 0.01) & (photo[..., 2] > photo[..., 0])
+    eau = ndi.binary_fill_holes(ndi.binary_closing(ndi.binary_opening(eau, iterations=2), iterations=3))
+    etiquettes, n = ndi.label(eau)
+    tailles = ndi.sum(eau, etiquettes, range(1, n + 1))
+    return np.isin(etiquettes, 1 + np.nonzero(tailles > 250)[0])
+
+
+def batiments(vegetation, mnt, mns, photo, eau, pas_x, pas_z, largeur_m, hauteur_m):
+    """Bâtiments : surfaces surélevées, lisses et non végétales, loin de l'eau et hors forêt.
+
+    Chaque bâtiment devient un rectangle orienté (analyse en composantes principales de son emprise).
+    """
+    lum = photo.mean(axis=2)
+    moyenne = ndi.uniform_filter(mns, 3)
+    rugosite = np.sqrt(np.maximum(ndi.uniform_filter(mns * mns, 3) - moyenne ** 2, 0))
+    vert = photo[..., 1] - (photo[..., 0] + photo[..., 2]) / 2
+    masque = (vegetation > 2.5) & (vegetation < 16) & (vert < 0.02) & (rugosite < 1.2) & ~ndi.binary_dilation(eau, iterations=10)
+    masque = ndi.binary_closing(ndi.binary_opening(masque))
+    etiquettes, n = ndi.label(masque)
+    entourage = ndi.uniform_filter((vegetation > 6).astype(np.float32), 17)
+    liste = []
+    for k, zone in enumerate(ndi.find_objects(etiquettes), start=1):
+        sel = etiquettes[zone] == k
+        if sel.sum() < 14:
+            continue
+        j, i = np.nonzero(sel)
+        j, i = j + zone[0].start, i + zone[1].start
+        if lum[j, i].mean() < 0.2 and (photo[j, i, 0] - photo[j, i, 1]).mean() < 0.04:
+            continue                                   # tache sombre : souvent un trou dans la canopée
+        if entourage[j, i].mean() > 0.55:
+            continue                                   # en pleine forêt
+        x, z = (i + 0.5) * pas_x - largeur_m / 2, (j + 0.5) * pas_z - hauteur_m / 2
+        cx, cz = x.mean(), z.mean()
+        cov = np.cov(np.vstack([x - cx, z - cz]))
+        valeurs, vecteurs = np.linalg.eigh(cov)
+        axe = vecteurs[:, 1]
+        angle = math.atan2(axe[1], axe[0])
+        u = (x - cx) * axe[0] + (z - cz) * axe[1]
+        v = -(x - cx) * axe[1] + (z - cz) * axe[0]
+        longueur, largeur = u.max() - u.min() + pas_x, v.max() - v.min() + pas_z
+        cx += (u.max() + u.min()) / 2 * axe[0] - (v.max() + v.min()) / 2 * axe[1]
+        cz += (u.max() + u.min()) / 2 * axe[1] + (v.max() + v.min()) / 2 * axe[0]
+        r, g, b = np.median(photo[j, i], axis=0)
+        liste.append([round(float(cx), 1), round(float(cz), 1), round(float(np.median(mnt[j, i])), 2),
+                      round(float(longueur), 1), round(float(largeur), 1), round(angle, 3),
+                      round(float(np.clip(np.median(vegetation[j, i]), 3, 12)), 1),
+                      round(float(r), 3), round(float(g), 3), round(float(b), 3)])
+    return liste
+
+
 def mercator(lon, lat):
     return math.radians(lon) * R_TERRE, math.log(math.tan(math.pi / 4 + math.radians(lat) / 2)) * R_TERRE
 
@@ -107,29 +200,31 @@ def main():
     h, w = mnt.shape
     pas_x, pas_z = largeur_m / w, hauteur_m / h
 
-    # Surface du terrain affiché : le sol, plus une canopée adoucie et réduite (l'exagération verticale s'applique aussi aux arbres)
-    canopee = flou(vegetation, 2)
-    surface = mnt + 0.35 * canopee
+    # Photo à la résolution du LiDAR, eau libre (le LiDAR invente une surface au-dessus des étangs : on l'efface)
+    photo = np.asarray(img.resize((w, h), Image.BOX), dtype=np.float32) / 255
+    eau = eau_libre(photo)
+    vegetation[ndi.binary_dilation(eau, iterations=3)] = 0
 
-    # Carte des normales (calculée sur la surface fine, avec la végétation réelle pour le détail des houppiers)
-    fine = mnt + vegetation
-    gz, gx = np.gradient(fine, pas_z, pas_x)
-    nx, ny, nz = -gx, np.ones_like(gx), -gz
-    norme = np.sqrt(nx * nx + ny * ny + nz * nz)
-    nx, nz = nx / norme, nz / norme
-    relief = np.dstack([
-        np.clip((nx * 0.5 + 0.5) * 255, 0, 255),
-        np.clip((nz * 0.5 + 0.5) * 255, 0, 255),
+    # Masques pour le sol : hauteur de végétation (sous-bois sombre) et eau libre
+    masques = np.dstack([
         np.clip(vegetation / 30 * 255, 0, 255),
+        np.clip(ndi.gaussian_filter(eau.astype(np.float32), 1.2) * 255, 0, 255),
+        np.zeros_like(vegetation),
     ]).astype(np.uint8)
-    Image.fromarray(relief).save(SORTIE / "relief_2k.webp", quality=92, method=6)
+    Image.fromarray(masques).save(SORTIE / "masques_2k.webp", quality=92, method=6)
 
+    # Grilles d'altitude du sol nu (les arbres et les maisons sont posés dessus)
     grilles = {}
     for nom, colonnes in (("hd", 640), ("sd", 320)):
         lignes = round(colonnes * hauteur_m / largeur_m)
-        g = reduire(surface, (lignes, colonnes))
-        g.astype("<f4").tofile(SORTIE / f"terrain_{nom}.bin")
-        grilles[nom] = {"fichier": f"terrain_{nom}.bin", "colonnes": colonnes, "lignes": lignes}
+        reduire(mnt, (lignes, colonnes)).astype("<f4").tofile(SORTIE / f"sol_{nom}.bin")
+        grilles[nom] = {"fichier": f"sol_{nom}.bin", "colonnes": colonnes, "lignes": lignes}
+
+    # Arbres un par un et maisons
+    foret = arbres(vegetation, mnt, ortho, pas_x, pas_z, largeur_m, hauteur_m)
+    foret.tofile(SORTIE / "arbres.bin")
+    maisons = batiments(vegetation, mnt, mns, photo, eau, pas_x, pas_z, largeur_m, hauteur_m)
+    (SORTIE / "batiments.json").write_text(json.dumps(maisons, separators=(",", ":")), encoding="utf-8")
 
     # Tracé GPX en coordonnées locales : x vers l'est, z vers le sud, origine au centre de l'emprise
     texte = GPX.read_text(encoding="utf-8")
@@ -148,14 +243,16 @@ def main():
         "source": manifeste["source"],
         "largeur_m": round(largeur_m, 2),
         "hauteur_m": round(hauteur_m, 2),
-        "altitude_min": round(float(surface.min()), 2),
-        "altitude_max": round(float(surface.max()), 2),
+        "altitude_min": round(float(mnt.min()), 2),
+        "altitude_max": round(float(mnt.max()), 2),
         "grilles": grilles,
-        "textures": {"ortho_hd": "ortho_4k.jpg", "ortho_sd": "ortho_2k.jpg", "relief": "relief_2k.webp", "vegetation_max_m": 30},
+        "batiments": {"fichier": "batiments.json", "colonnes": ["x", "z", "altitude_sol", "longueur", "largeur", "angle", "hauteur", "r", "v", "b"], "nombre": len(maisons)},
+        "arbres": {"fichier": "arbres.bin", "colonnes": ["x", "z", "altitude_sol", "hauteur", "rayon", "r", "v", "b"], "nombre": int(len(foret))},
+        "textures": {"ortho_hd": "ortho_4k.jpg", "ortho_sd": "ortho_2k.jpg", "masques": "masques_2k.webp", "vegetation_max_m": 30},
         "trace": {"colonnes": ["x", "z", "altitude_sol", "distance"], "points": trace, "longueur_m": round(cumul, 1)},
     }
     (SORTIE / "scene.json").write_text(json.dumps(scene, separators=(",", ":")), encoding="utf-8")
-    print(f"Emprise {largeur_m:.0f} × {hauteur_m:.0f} m, altitudes {surface.min():.1f} à {surface.max():.1f} m, tracé {cumul:.0f} m")
+    print(f"Emprise {largeur_m:.0f} × {hauteur_m:.0f} m, altitudes {mnt.min():.1f} à {mnt.max():.1f} m, tracé {cumul:.0f} m, {len(foret)} arbres, {len(maisons)} bâtiments")
 
 
 if __name__ == "__main__":
