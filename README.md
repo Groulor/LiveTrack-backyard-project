@@ -24,17 +24,19 @@ Les données IGN sont sous Licence Ouverte (Etalab 2.0) et doivent être crédit
 ## Lancer le site en local
 
 1. Télécharger les données IGN (voir plus haut) dans `data/ign/`.
-2. Préparer la scène : `python tools/preparer_scene.py` (Python 3, numpy et Pillow).
+2. Préparer la scène : `python tools/preparer_scene.py` (Python 3, numpy, Pillow et scipy).
 3. Servir le dossier `web/` : `python -m http.server 8000 --directory web`, puis ouvrir http://localhost:8000.
 
 Paramètres d'adresse utiles :
 
 | Paramètre | Effet |
 | --- | --- |
-| `?ambiance=jour` ou `nuit` | Force l'ambiance (sinon : nuit entre 22:00 et 6:00, heure de course). |
+| `?ambiance=jour`, `soir` ou `nuit` | Force la lumière (sinon selon l'heure de course : soir de 20:00 à 22:00, nuit jusqu'à 5:00, aube jusqu'à 7:00). |
 | `?vitesse=60` | Vitesse de la simulation, en secondes de course par seconde (4 par défaut). |
 | `?t=24000` | Instant de départ de la simulation, en secondes depuis 17:00. |
 | `?fixe` | Coupe la rotation automatique de la caméra. |
+| `?camera=proche` | Démarre au plus près du coureur suivi. |
+| `?camera=x,z,distance,angle,azimut` | Démarre sur un point précis (mètres depuis le centre de la zone, angles en radians). |
 
 ## Contribuer
 
