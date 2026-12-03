@@ -2,13 +2,15 @@
 
 Entrées :
   data/ign/manifeste.json et les tuiles qu'il décrit (photo aérienne, MNT, MNS LiDAR HD)
+  data/ign/complements.json, facultatif (BD TOPO, paysage élargi)
   data/parcours/boucle.gpx
 
 Sorties (web/data/, régénérables, non versionnées) :
   ortho_4k.jpg, ortho_2k.jpg   photo aérienne assemblée (ordinateur, téléphone)
-  masques_2k.webp               R : hauteur de végétation (0 à 30 m), G : eau libre
+  masques_2k.webp               R : hauteur de végétation (0 à 30 m), G : eau, B : routes
   sol_hd.bin, sol_sd.bin       grilles d'altitude du sol nu (float32, en mètres)
-  arbres.bin                   un houppier par arbre repéré dans le LiDAR (float32, 8 colonnes)
+  arbres.bin                   un houppier par arbre repéré dans le LiDAR (float32, 9 colonnes)
+  ortho_large.jpg, sol_large.bin  paysage élargi autour de la zone (si les compléments sont téléchargés)
   batiments.json               bâtiments repérés (rectangle orienté, hauteur, couleur du toit)
   scene.json                   dimensions, grilles, tracé et description des fichiers ci-dessus
 
@@ -22,8 +24,13 @@ import re
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 from scipy import ndimage as ndi
+
+try:                                   # lancé comme script (python tools/preparer_scene.py)
+    import bdtopo
+except ImportError:                    # importé depuis les tests
+    from tools import bdtopo
 
 RACINE = Path(__file__).resolve().parent.parent
 IGN = RACINE / "data" / "ign"
@@ -38,8 +45,8 @@ def assembler(couche, lecteur):
     """Assemble les tuiles d'une couche décrite dans le manifeste (ligne 0 = nord)."""
     lignes = []
     for r in range(couche["rows"]):
-        ligne = [lecteur(IGN / f'{couche["fichiers"][0].split("_")[0]}_{r}_{k}.{couche["fichiers"][0].split(".")[-1]}')
-                 for k in range(couche["cols"])]
+        prefixe, extension = couche["fichiers"][0].rsplit("_", 2)[0], couche["fichiers"][0].rsplit(".", 1)[1]
+        ligne = [lecteur(IGN / f"{prefixe}_{r}_{k}.{extension}") for k in range(couche["cols"])]
         lignes.append(np.concatenate(ligne, axis=1))
     return np.concatenate(lignes, axis=0)
 
@@ -129,7 +136,8 @@ def eau_libre(photo):
 def batiments(vegetation, mnt, mns, photo, eau, pas_x, pas_z, largeur_m, hauteur_m):
     """Bâtiments : surfaces surélevées, lisses et non végétales, loin de l'eau et hors forêt.
 
-    Chaque bâtiment devient un rectangle orienté (analyse en composantes principales de son emprise).
+    Chaque bâtiment devient un rectangle orienté (analyse en composantes principales de son emprise),
+    au même format que bdtopo.batiments. Sert quand la BD TOPO n'a pas été téléchargée.
     """
     lum = photo.mean(axis=2)
     moyenne = ndi.uniform_filter(mns, 3)
@@ -163,12 +171,35 @@ def batiments(vegetation, mnt, mns, photo, eau, pas_x, pas_z, largeur_m, hauteur
         cz += (u.max() + u.min()) / 2 * axe[1] + (v.max() + v.min()) / 2 * axe[0]
         if largeur > longueur:                         # emprise presque carrée : le faîtage suit le plus grand côté
             longueur, largeur, angle = largeur, longueur, angle + math.pi / 2
-        r, g, b = np.median(photo[j, i], axis=0)
-        liste.append([round(float(cx), 1), round(float(cz), 1), round(float(np.median(mnt[j, i])), 2),
-                      round(float(longueur), 1), round(float(largeur), 1), round(angle, 3),
-                      round(float(np.clip(np.median(vegetation[j, i]), 3, 12)), 1),
-                      round(float(r), 3), round(float(g), 3), round(float(b), 3)])
+        mur = max(3.5, float(np.median(vegetation[j, i])) * 0.62)
+        ax, az = math.cos(angle), math.sin(angle)
+        coins = [(cx + u * ax - w * az, cz + u * az + w * ax) for u, w in
+                 ((longueur / 2, largeur / 2), (longueur / 2, -largeur / 2), (-longueur / 2, -largeur / 2), (-longueur / 2, largeur / 2))]
+        liste.append({
+            "contour": [[round(float(x), 1), round(float(z), 1)] for x, z in coins],
+            "sol": round(float(np.median(mnt[j, i])), 2), "mur": round(mur, 1), "faite": round(mur + min(largeur * 0.42, 5.5), 1),
+            "toit": [round(float(c), 3) for c in np.median(photo[j, i], axis=0)],
+            "rectangle": [round(float(cx), 1), round(float(cz), 1), round(float(longueur), 1), round(float(largeur), 1), round(angle, 3)],
+            "nature": None,
+        })
     return liste
+
+
+def preparer_paysage(largeur_m, hauteur_m):
+    """Photo et relief élargis (trois fois l'emprise dans chaque direction), si les compléments sont là."""
+    chemin = IGN / "complements.json"
+    if not chemin.exists():
+        return None
+    couches = json.loads(chemin.read_text(encoding="utf-8")).get("couches", {})
+    if "ortho_large" not in couches or "mnt_large" not in couches:
+        return None
+    photo = assembler(couches["ortho_large"], lambda p: np.asarray(Image.open(p).convert("RGB")))
+    Image.fromarray(photo).save(SORTIE / "ortho_large.jpg", quality=86, optimize=True, progressive=True)
+    c = couches["mnt_large"]
+    sol = boucher_trous(assembler(c, lire_bil(c["largeur_tuile"], c["hauteur_tuile"])))
+    sol.astype("<f4").tofile(SORTIE / "sol_large.bin")
+    return {"ortho": "ortho_large.jpg", "fichier": "sol_large.bin", "colonnes": sol.shape[1], "lignes": sol.shape[0],
+            "largeur_m": round(largeur_m * 3, 2), "hauteur_m": round(hauteur_m * 3, 2)}
 
 
 def mercator(lon, lat):
@@ -204,14 +235,30 @@ def main():
 
     # Photo à la résolution du LiDAR, eau libre (le LiDAR invente une surface au-dessus des étangs : on l'efface)
     photo = np.asarray(img.resize((w, h), Image.BOX), dtype=np.float32) / 255
-    eau = eau_libre(photo)
+    # BD TOPO si les compléments ont été téléchargés, sinon détection dans le LiDAR et la photo
+    proj = bdtopo.Projection((x0, y0, x1, y1), largeur_m, hauteur_m, mnt.shape)
+    topo = {nom: bdtopo.lire(IGN, nom) for nom in ("batiments", "routes", "eau", "cours_eau", "vegetation")}
+    eau = bdtopo.masque_eau(topo["eau"], topo["cours_eau"], proj) if topo["eau"] else eau_libre(photo)
+    routes = bdtopo.masque_routes(topo["routes"], proj) if topo["routes"] else np.zeros(mnt.shape, np.uint8)
+    coniferes = bdtopo.masque_coniferes(topo["vegetation"], proj) if topo["vegetation"] else np.zeros(mnt.shape, bool)
+    # Le LiDAR invente une surface au-dessus de l'eau : on y efface la végétation
     vegetation[ndi.binary_dilation(eau, iterations=3)] = 0
 
-    # Masques pour le sol : hauteur de végétation (sous-bois sombre) et eau libre
+    if topo["batiments"]:
+        maisons = bdtopo.batiments(topo["batiments"], proj, mnt, vegetation, photo)
+    else:
+        maisons = batiments(vegetation, mnt, mns, photo, eau, pas_x, pas_z, largeur_m, hauteur_m)
+    emprises = Image.new("L", (w, h), 0)
+    dessin = ImageDraw.Draw(emprises)
+    for m in maisons:
+        dessin.polygon([((x / largeur_m + 0.5) * w, (z / hauteur_m + 0.5) * h) for x, z in m["contour"]], fill=255)
+    emprises = np.asarray(emprises) > 0
+
+    # Masques pour le sol : hauteur de végétation (sous-bois sombre), eau, routes (255 goudron, 150 empierré, 80 terre)
     masques = np.dstack([
         np.clip(vegetation / 30 * 255, 0, 255),
         np.clip(ndi.gaussian_filter(eau.astype(np.float32), 1.2) * 255, 0, 255),
-        np.zeros_like(vegetation),
+        routes,
     ]).astype(np.uint8)
     Image.fromarray(masques).save(SORTIE / "masques_2k.webp", quality=92, method=6)
 
@@ -222,11 +269,18 @@ def main():
         reduire(mnt, (lignes, colonnes)).astype("<f4").tofile(SORTIE / f"sol_{nom}.bin")
         grilles[nom] = {"fichier": f"sol_{nom}.bin", "colonnes": colonnes, "lignes": lignes}
 
-    # Arbres un par un et maisons
+    # Arbres un par un, sauf sur l'eau, les routes et les bâtiments ; espèce : 0 feuillu, 1 conifère
     foret = arbres(vegetation, mnt, ortho, pas_x, pas_z, largeur_m, hauteur_m)
+    i = np.clip(((foret[:, 0] + largeur_m / 2) / pas_x).astype(int), 0, w - 1)
+    j = np.clip(((foret[:, 1] + hauteur_m / 2) / pas_z).astype(int), 0, h - 1)
+    interdit = ndi.binary_dilation(eau | emprises | (routes >= 150), iterations=1)
+    garder = ~interdit[j, i]
+    foret = np.column_stack([foret[garder], coniferes[j, i][garder].astype("<f4")]).astype("<f4")
     foret.tofile(SORTIE / "arbres.bin")
-    maisons = batiments(vegetation, mnt, mns, photo, eau, pas_x, pas_z, largeur_m, hauteur_m)
-    (SORTIE / "batiments.json").write_text(json.dumps(maisons, separators=(",", ":")), encoding="utf-8")
+    (SORTIE / "batiments.json").write_text(json.dumps(maisons, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+
+    # Paysage élargi en basse définition, pour prolonger la scène jusqu'à l'horizon
+    paysage = preparer_paysage(largeur_m, hauteur_m)
 
     # Tracé GPX en coordonnées locales : x vers l'est, z vers le sud, origine au centre de l'emprise
     texte = GPX.read_text(encoding="utf-8")
@@ -248,8 +302,10 @@ def main():
         "altitude_min": round(float(mnt.min()), 2),
         "altitude_max": round(float(mnt.max()), 2),
         "grilles": grilles,
-        "batiments": {"fichier": "batiments.json", "colonnes": ["x", "z", "altitude_sol", "longueur", "largeur", "angle", "hauteur", "r", "v", "b"], "nombre": len(maisons)},
-        "arbres": {"fichier": "arbres.bin", "colonnes": ["x", "z", "altitude_sol", "hauteur", "rayon", "r", "v", "b"], "nombre": int(len(foret))},
+        "batiments": {"fichier": "batiments.json", "nombre": len(maisons)},
+        "arbres": {"fichier": "arbres.bin", "colonnes": ["x", "z", "altitude_sol", "hauteur", "rayon", "r", "v", "b", "conifere"], "nombre": int(len(foret))},
+        "paysage": paysage,
+        "bd_topo": bool(topo["batiments"]),
         "textures": {"ortho_hd": "ortho_4k.jpg", "ortho_sd": "ortho_2k.jpg", "masques": "masques_2k.webp", "vegetation_max_m": 30},
         "trace": {"colonnes": ["x", "z", "altitude_sol", "distance"], "points": trace, "longueur_m": round(cumul, 1)},
     }
