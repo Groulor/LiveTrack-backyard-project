@@ -69,7 +69,7 @@ export class Scene3D {
     const controles = new OrbitControls(camera, renderer.domElement);
     controles.target.copy(this.centre);
     controles.enableDamping = true; controles.dampingFactor = 0.06;
-    controles.minDistance = 500; controles.maxDistance = 6500;
+    controles.minDistance = 350; controles.maxDistance = 8000;
     controles.minPolarAngle = 0.25; controles.maxPolarAngle = 1.2;
     controles.autoRotate = this.rotation; controles.autoRotateSpeed = 0.12;
     controles.screenSpacePanning = false;
