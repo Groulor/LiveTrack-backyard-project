@@ -22,15 +22,18 @@
   pre { margin:18px 0 0; max-height:260px; overflow:auto; padding:14px 16px; border-radius:18px; background:rgba(255,255,255,.045); border:1px solid rgba(255,255,255,.06); color:var(--ink3); font:12px/1.6 ui-monospace, Consolas, monospace; white-space:pre-wrap }
   .ok { color:var(--accent) } .ko { color:var(--err) }
   small { color:var(--ink3) }
+  code { font:12px ui-monospace, Consolas, monospace; color:var(--ink) }
 </style>
 </head>
 <body>
 <main>
   <h1>Données IGN <span>de la boucle.</span></h1>
   <p>Cette page télécharge, pour la zone de la course (environ 3,2 × 4,1 km autour de la boucle), la photo aérienne de l'IGN et les altitudes LiDAR HD : le sol (MNT) et la surface avec les arbres (MNS). Comptez une à deux minutes.</p>
+  <p>Les <b>compléments</b> ajoutent la BD TOPO de la zone (contours et hauteurs des bâtiments, routes et chemins, plans d'eau, zones de végétation) et un paysage élargi en basse définition (environ 10 × 12 km) pour prolonger la scène jusqu'à l'horizon. Ils s'écrivent dans le même dossier que le reste, à côté de <code>manifeste.json</code>.</p>
   <p><small>Données IGN sous Licence Ouverte Etalab 2.0 · Source : IGN, Géoplateforme.</small></p>
   <div class="row">
-    <button class="main" id="go">Télécharger</button>
+    <button class="main" id="go">Tout télécharger</button>
+    <button id="complements">Seulement les compléments</button>
     <button id="zip" disabled>Enregistrer l'archive</button>
   </div>
   <div class="bar"><i id="barre"></i></div>
@@ -49,13 +52,36 @@ const COUCHES = [
   { nom: 'mns', titre: 'Surface avec les arbres (MNS)', couches: ['IGNF_LIDAR-HD_MNS_ELEVATION.ELEVATIONGRIDCOVERAGE.LAMB93'], format: 'image/x-bil;bits=32', ext: 'bil', cols: 2, rows: 2, w: 1024, h: 1314, obligatoire: false },
 ];
 
+// Paysage élargi : trois fois l'emprise dans chaque direction, en basse définition (environ 5 m par pixel pour la photo, 20 m pour le relief)
+const LARGE = (() => {
+  const [x0, y0, x1, y1] = BBOX, dx = x1 - x0, dy = y1 - y0;
+  return [x0 - dx, y0 - dy, x1 + dx, y1 + dy];
+})();
+const COUCHES_LARGES = [
+  { nom: 'ortho_large', titre: 'Photo aérienne élargie', couches: ['ORTHOIMAGERY.ORTHOPHOTOS'], format: 'image/jpeg', ext: 'jpg', cols: 2, rows: 3, w: 1024, h: 876, bbox: LARGE },
+  { nom: 'mnt_large', titre: 'Relief élargi', couches: ['ELEVATION.ELEVATIONGRIDCOVERAGE.HIGHRES', 'IGNF_LIDAR-HD_MNT_ELEVATION.ELEVATIONGRIDCOVERAGE.LAMB93'], format: 'image/x-bil;bits=32', ext: 'bil', cols: 1, rows: 1, w: 512, h: 657, bbox: LARGE },
+];
+
+// BD TOPO (vecteurs) par le service WFS de la Géoplateforme, en GeoJSON
+const WFS = 'https://data.geopf.fr/wfs/ows?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&OUTPUTFORMAT=application/json&SRSNAME=EPSG:4326';
+const VECTEURS = [
+  { nom: 'batiments', titre: 'Bâtiments', type: 'BDTOPO_V3:batiment' },
+  { nom: 'routes', titre: 'Routes et chemins', type: 'BDTOPO_V3:troncon_de_route' },
+  { nom: 'eau', titre: "Plans d'eau", type: 'BDTOPO_V3:surface_hydrographique' },
+  { nom: 'cours_eau', titre: "Cours d'eau", type: 'BDTOPO_V3:troncon_hydrographique' },
+  { nom: 'vegetation', titre: 'Zones de végétation', type: 'BDTOPO_V3:zone_de_vegetation' },
+];
+
 const fichiers = new Map();   // nom → Blob
 let dossier = null;           // dossier choisi (File System Access API), si disponible
 const $ = (id) => document.getElementById(id);
 const log = (txt, cls) => { const s = document.createElement('div'); if (cls) s.className = cls; s.textContent = txt; $('journal').append(s); $('journal').scrollTop = 1e9; };
 
+// Web Mercator → longitude, latitude
+const versLonLat = (x, y) => [x / 6378137 * 180 / Math.PI, (2 * Math.atan(Math.exp(y / 6378137)) - Math.PI / 2) * 180 / Math.PI];
+
 function tuiles(c) {
-  const [x0, y0, x1, y1] = BBOX, dx = (x1 - x0) / c.cols, dy = (y1 - y0) / c.rows, out = [];
+  const [x0, y0, x1, y1] = c.bbox ?? BBOX, dx = (x1 - x0) / c.cols, dy = (y1 - y0) / c.rows, out = [];
   for (let r = 0; r < c.rows; r++) for (let k = 0; k < c.cols; k++) {
     // r = 0 en haut de l'image (nord)
     const bx0 = x0 + k * dx, bx1 = bx0 + dx, by1 = y1 - r * dy, by0 = by1 - dy;
@@ -64,12 +90,12 @@ function tuiles(c) {
   return out;
 }
 
-async function recuperer(url, attendu) {
+async function recuperer(url, attendu, json = false) {
   for (let essai = 1; essai <= 3; essai++) {
     try {
       const rep = await fetch(url);
       const type = rep.headers.get('content-type') || '';
-      if (!rep.ok || /xml|html|json/.test(type)) {
+      if (!rep.ok || (json ? !/json/.test(type) : /xml|html|json/.test(type))) {
         const t = (await rep.text()).slice(0, 300).replace(/\s+/g, ' ');
         throw new Error(`HTTP ${rep.status} · ${t}`);
       }
@@ -91,37 +117,36 @@ async function enregistrer(nom, blob) {
   }
 }
 
-async function lancer() {
-  $('go').disabled = true;
-  if (window.showDirectoryPicker) {
-    try { dossier = await window.showDirectoryPicker({ id: 'hirondelle-ign', mode: 'readwrite' }); log(`Dossier choisi : ${dossier.name}`, 'ok'); }
-    catch { log("Pas de dossier choisi : les fichiers iront dans une archive à enregistrer à la fin."); }
-  }
-  const total = COUCHES.reduce((s, c) => s + c.cols * c.rows, 0);
-  let fait = 0;
-  const manifeste = { emprise_epsg3857: BBOX, crs: 'EPSG:3857', source: 'IGN, Géoplateforme (Licence Ouverte Etalab 2.0)', date: new Date().toISOString(), couches: {} };
+async function choisirDossier() {
+  if (dossier || !window.showDirectoryPicker) return;
+  try { dossier = await window.showDirectoryPicker({ id: 'hirondelle-ign', mode: 'readwrite' }); log(`Dossier choisi : ${dossier.name}`, 'ok'); }
+  catch { log("Pas de dossier choisi : les fichiers iront dans une archive à enregistrer à la fin."); }
+}
 
-  for (const c of COUCHES) {
+// Télécharge une liste de couches WMS tuile par tuile ; renvoie leur description pour le manifeste
+async function telechargerCouches(liste, avancer) {
+  const decrites = {};
+  for (const c of liste) {
     let reussie = null;
     for (const couche of c.couches) {
       log(`${c.titre} · essai avec ${couche}`);
       try {
-        const liste = tuiles(c);
+        const morceaux = tuiles(c);
         const files = [];
         // 4 téléchargements en parallèle au plus, pour ménager le serveur
-        for (let i = 0; i < liste.length; i += 4) {
-          await Promise.all(liste.slice(i, i + 4).map(async (t) => {
+        for (let i = 0; i < morceaux.length; i += 4) {
+          await Promise.all(morceaux.slice(i, i + 4).map(async (t) => {
             const url = `${WMS}&LAYERS=${encodeURIComponent(couche)}&FORMAT=${encodeURIComponent(c.format)}&BBOX=${t.bbox.join(',')}&WIDTH=${c.w}&HEIGHT=${c.h}`;
             const attendu = c.ext === 'bil' ? c.w * c.h * 4 : 0;
             const blob = await recuperer(url, attendu);
             const nom = `${c.nom}_${t.r}_${t.k}.${c.ext}`;
             await enregistrer(nom, blob);
             files.push(nom);
-            fait++; $('barre').style.width = `${(fait / total) * 100}%`; $('etat').textContent = `${fait} / ${total} tuiles`;
+            avancer(1);
           }));
         }
         reussie = couche;
-        manifeste.couches[c.nom] = { couche, format: c.format, cols: c.cols, rows: c.rows, largeur_tuile: c.w, hauteur_tuile: c.h, fichiers: files.sort() };
+        decrites[c.nom] = { couche, format: c.format, cols: c.cols, rows: c.rows, largeur_tuile: c.w, hauteur_tuile: c.h, fichiers: files.sort(), ...(c.bbox ? { emprise_epsg3857: c.bbox } : {}) };
         log(`${c.titre} : ${files.length} tuiles reçues`, 'ok');
         break;
       } catch (e) {
@@ -129,11 +154,58 @@ async function lancer() {
       }
     }
     if (!reussie) {
-      if (c.obligatoire) { log(`${c.titre} : impossible à récupérer. Envoie-moi ce journal.`, 'ko'); }
-      fait += c.cols * c.rows;
+      if (c.obligatoire) log(`${c.titre} : impossible à récupérer. Envoie-moi ce journal.`, 'ko');
+      avancer(c.cols * c.rows - (decrites[c.nom]?.fichiers.length ?? 0));
     }
   }
-  await enregistrer('manifeste.json', new Blob([JSON.stringify(manifeste, null, 2)], { type: 'application/json' }));
+  return decrites;
+}
+
+// Télécharge les couches BD TOPO de l'emprise, page par page, en un fichier GeoJSON par couche
+async function telechargerVecteurs(avancer) {
+  const [o, s] = versLonLat(BBOX[0], BBOX[1]), [e, n] = versLonLat(BBOX[2], BBOX[3]);
+  const emprise = `${s},${o},${n},${e},urn:ogc:def:crs:EPSG::4326`;
+  const decrits = {};
+  for (const v of VECTEURS) {
+    try {
+      const objets = [];
+      for (let depart = 0; ; depart += 1000) {
+        const url = `${WFS}&TYPENAMES=${encodeURIComponent(v.type)}&BBOX=${emprise}&COUNT=1000&STARTINDEX=${depart}`;
+        const page = JSON.parse(await (await recuperer(url, 0, true)).text());
+        objets.push(...page.features);
+        if (page.features.length < 1000) break;
+      }
+      const nom = `bdtopo_${v.nom}.geojson`;
+      await enregistrer(nom, new Blob([JSON.stringify({ type: 'FeatureCollection', features: objets })], { type: 'application/geo+json' }));
+      decrits[v.nom] = { couche: v.type, fichier: nom, nombre: objets.length };
+      log(`${v.titre} : ${objets.length} objets`, 'ok');
+    } catch (err) {
+      log(`${v.titre} : échec · ${err.message}`, 'ko');
+    }
+    avancer(1);
+  }
+  return decrits;
+}
+
+async function lancer(complementsSeuls) {
+  $('go').disabled = $('complements').disabled = true;
+  await choisirDossier();
+  const total = (complementsSeuls ? 0 : COUCHES.reduce((s, c) => s + c.cols * c.rows, 0))
+    + COUCHES_LARGES.reduce((s, c) => s + c.cols * c.rows, 0) + VECTEURS.length;
+  let fait = 0;
+  const avancer = (n) => { fait += n; $('barre').style.width = `${(fait / total) * 100}%`; $('etat').textContent = `${fait} / ${total} éléments`; };
+  const source = 'IGN, Géoplateforme (Licence Ouverte Etalab 2.0)';
+
+  if (!complementsSeuls) {
+    const couches = await telechargerCouches(COUCHES, avancer);
+    const manifeste = { emprise_epsg3857: BBOX, crs: 'EPSG:3857', source, date: new Date().toISOString(), couches };
+    await enregistrer('manifeste.json', new Blob([JSON.stringify(manifeste, null, 2)], { type: 'application/json' }));
+  }
+  const larges = await telechargerCouches(COUCHES_LARGES, avancer);
+  const vecteurs = await telechargerVecteurs(avancer);
+  const complements = { emprise_epsg3857: BBOX, emprise_large_epsg3857: LARGE, crs: 'EPSG:3857', source, date: new Date().toISOString(), couches: larges, vecteurs };
+  await enregistrer('complements.json', new Blob([JSON.stringify(complements, null, 2)], { type: 'application/json' }));
+
   $('barre').style.width = '100%';
   $('etat').textContent = dossier ? `Terminé : ${fichiers.size} fichiers écrits dans « ${dossier.name} ».` : `Terminé : ${fichiers.size} fichiers. Clique sur « Enregistrer l'archive ».`;
   log('Terminé.', 'ok');
@@ -152,7 +224,8 @@ async function archiver() {
   log(`Archive enregistrée (${(out.size / 1e6).toFixed(1)} Mo).`, 'ok');
 }
 
-$('go').onclick = () => lancer().catch((e) => log(`Erreur : ${e.message}`, 'ko'));
+$('go').onclick = () => lancer(false).catch((e) => log(`Erreur : ${e.message}`, 'ko'));
+$('complements').onclick = () => lancer(true).catch((e) => log(`Erreur : ${e.message}`, 'ko'));
 $('zip').onclick = () => archiver().catch((e) => log(`Erreur : ${e.message}`, 'ko'));
 </script>
 </body>
