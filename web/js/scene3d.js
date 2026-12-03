@@ -1,20 +1,18 @@
-// Scène 3D du parcours : terrain IGN, tracé lumineux, coureurs, caméra « drone ».
+// Scène 3D du parcours, rendue comme un monde miniature : relief LiDAR HD, photo IGN étalonnée,
+// forêt plantée arbre par arbre, maisons, étangs, tracé lumineux, coureurs et caméra « drone ».
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 
-const AMBIANCES = {
-  jour: {
-    fond: 0x0b1115, brume: 0x1a242b, soleil: [0.55, 0.42, 0.72], couleurSoleil: [1.0, 0.92, 0.80], ciel: [0.42, 0.50, 0.58],
-    saturation: 0.62, exposition: 1.2, trace: [1, 1, 1], nuit: 0,
-  },
-  nuit: {
-    fond: 0x05080b, brume: 0x0a1016, soleil: [-0.45, 0.35, -0.55], couleurSoleil: [0.62, 0.72, 0.95], ciel: [0.10, 0.13, 0.18],
-    saturation: 0.15, exposition: 1.0, trace: [1, 1, 1], nuit: 1,
-  },
+// Lumières selon l'heure de course. Le soleil est donné par une direction (vers lui) et une couleur.
+const LUMIERES = {
+  jour: { soleil: [-0.55, 0.62, 0.45], couleur: 0xfff0dc, force: 3.2, ciel: 0xbfd6ff, sol: 0x3a3326, forceCiel: 1.1, fond: 0x0d1013, exposition: 1.12, bloom: 0.3, eau: [0.09, 0.14, 0.19], fenetres: 0 },
+  soir: { soleil: [-0.80, 0.24, -0.55], couleur: 0xffbe80, force: 3.8, ciel: 0x8f8ad0, sol: 0x2b1c12, forceCiel: 0.9, fond: 0x110d0f, exposition: 1.2, bloom: 0.4, eau: [0.16, 0.1, 0.09], fenetres: 0.45 },
+  nuit: { soleil: [0.45, 0.75, 0.35], couleur: 0xa8bcff, force: 1.5, ciel: 0x3a5088, sol: 0x0a0c12, forceCiel: 0.95, fond: 0x05070a, exposition: 1.5, bloom: 0.7, eau: [0.05, 0.08, 0.14], fenetres: 1.4 },
 };
 
 export class Scene3D {
@@ -23,7 +21,7 @@ export class Scene3D {
     this.d = donnees;              // scene.json
     this.exag = options.exageration ?? 2.6;
     this.mobile = options.mobile ?? false;
-    this.ambiance = AMBIANCES[options.ambiance] ?? AMBIANCES.jour;
+    this.lumiere = LUMIERES[options.ambiance] ? options.ambiance : 'jour';
     this.base = options.base ?? 'data/';
     this.surSelection = options.surSelection ?? (() => {});
     this.rotation = options.rotation ?? true;
@@ -35,13 +33,12 @@ export class Scene3D {
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, this.mobile ? 2 : 1.75));
     renderer.setSize(this.conteneur.clientWidth, this.conteneur.clientHeight);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = this.ambiance.exposition;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.conteneur.appendChild(renderer.domElement);
     this.renderer = renderer;
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(this.ambiance.fond);
+    scene.background = new THREE.Color();
     this.scene = scene;
 
     const camera = new THREE.PerspectiveCamera(32, this.conteneur.clientWidth / this.conteneur.clientHeight, 10, 30000);
@@ -49,14 +46,16 @@ export class Scene3D {
 
     // Données
     const grille = d.grilles[this.mobile ? 'sd' : 'hd'];
-    const [hauteurs, ortho, relief] = await Promise.all([
-      fetch(this.base + grille.fichier).then((r) => r.arrayBuffer()).then((b) => new Float32Array(b)),
+    const binaire = (fichier) => fetch(this.base + fichier).then((r) => r.arrayBuffer()).then((b) => new Float32Array(b));
+    const [hauteurs, ortho, masques, arbres, maisons] = await Promise.all([
+      binaire(grille.fichier),
       this.texture(this.base + d.textures[this.mobile ? 'ortho_sd' : 'ortho_hd'], true),
-      this.texture(this.base + d.textures.relief, false),
+      this.texture(this.base + d.textures.masques, false),
+      binaire(d.arbres.fichier),
+      fetch(this.base + d.batiments.fichier).then((r) => r.json()),
     ]);
     this.grille = { ...grille, hauteurs };
-
-    this.creerTerrain(ortho, relief);
+    this.creerMonde(ortho, masques, arbres, maisons);
     this.creerTrace();
     this.creerCoureurs();
 
@@ -73,13 +72,15 @@ export class Scene3D {
     this.controles = controles;
     this.placerCamera(this.mobile ? 5200 : 4300, 0.98, -0.25);
 
-    // Post-traitement : halo sur les éléments lumineux
+    // Post-traitement : halo sur les éléments lumineux, puis flou de maquette
     const composer = new EffectComposer(renderer);
     composer.addPass(new RenderPass(scene, camera));
-    this.bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), this.ambiance.nuit ? 0.75 : 0.38, 0.55, 0.86);
+    this.bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.3, 0.55, 0.86);
     composer.addPass(this.bloom);
+    composer.addPass(this.creerFlouMaquette());
     composer.addPass(new OutputPass());
     this.composer = composer;
+    this.appliquerLumiere(this.lumiere);
 
     window.addEventListener('resize', () => this.redimensionner());
     renderer.domElement.addEventListener('pointerdown', (e) => { this.depart = [e.clientX, e.clientY]; });
@@ -108,75 +109,264 @@ export class Scene3D {
     return (alt - this.d.altitude_min) * this.exag;
   }
 
-  creerTerrain(ortho, relief) {
+  // Maillage du sol sur toute l'emprise, à partir de la grille d'altitude (sol nu, sans la végétation)
+  maillageSol() {
     const { d } = this, { colonnes, lignes, hauteurs } = this.grille;
-    const geo = new THREE.PlaneGeometry(d.largeur_m, d.hauteur_m, colonnes - 1, lignes - 1);
-    geo.rotateX(-Math.PI / 2);
-    const pos = geo.attributes.position;
-    for (let k = 0; k < pos.count; k++) pos.setY(k, (hauteurs[k] - d.altitude_min) * this.exag);
+    const [i0, i1, j0, j1] = [0, colonnes - 1, 0, lignes - 1];
+    const X = (i) => (i / (colonnes - 1) - 0.5) * d.largeur_m, Z = (j) => (j / (lignes - 1) - 0.5) * d.hauteur_m;
+    const Y = (i, j) => (hauteurs[j * colonnes + i] - d.altitude_min) * this.exag;
+    const nc = i1 - i0 + 1, nl = j1 - j0 + 1;
+    const positions = new Float32Array(nc * nl * 3), uvs = new Float32Array(nc * nl * 2), index = [];
+    for (let j = 0; j < nl; j++) for (let i = 0; i < nc; i++) {
+      const k = j * nc + i;
+      positions.set([X(i0 + i), Y(i0 + i, j0 + j), Z(j0 + j)], k * 3);
+      uvs.set([(i0 + i) / (colonnes - 1), 1 - (j0 + j) / (lignes - 1)], k * 2);
+      if (i < nc - 1 && j < nl - 1) index.push(k, k + nc, k + 1, k + 1, k + nc, k + nc + 1);
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    geo.setIndex(index);
     geo.computeVertexNormals();
-    const a = this.ambiance;
-    this.uniformsTerrain = {
-      uOrtho: { value: ortho }, uRelief: { value: relief },
-      uSoleil: { value: new THREE.Vector3(...a.soleil).normalize() },
-      uCouleurSoleil: { value: new THREE.Vector3(...a.couleurSoleil) },
-      uCiel: { value: new THREE.Vector3(...a.ciel) },
-      uBrume: { value: new THREE.Color(a.brume) }, uFond: { value: new THREE.Color(a.fond) },
-      uSaturation: { value: a.saturation }, uExag: { value: this.exag }, uNuit: { value: a.nuit },
+    return { geo, limites: [X(i0), X(i1), Z(j0), Z(j1)] };
+  }
+
+  // Monde miniature : sol photo étalonné, forêt plantée arbre par arbre, maisons, eau, soleil et ombres portées
+  creerMonde(ortho, masques, arbres, maisons) {
+    const { d } = this, b = this.maillageSol();
+    // Fondu des bords dans le fond, appliqué à tous les matériaux du monde
+    const [bx0, bx1, bz0, bz1] = b.limites;
+    this.uniformsMonde = { uTemps: { value: 0 }, uCielEau: { value: new THREE.Vector3(0.09, 0.14, 0.19) } };
+    this.uniformsBord = {
+      uCentreBord: { value: new THREE.Vector2((bx0 + bx1) / 2, (bz0 + bz1) / 2) },
+      uDemi: { value: new THREE.Vector2((bx1 - bx0) / 2 - 60, (bz1 - bz0) / 2 - 60) },
+      uMarge: { value: 650 }, uFondBord: { value: new THREE.Color() },
     };
-    const mat = new THREE.ShaderMaterial({
-      uniforms: this.uniformsTerrain,
+    const renderer = this.renderer;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+    const sol = new THREE.MeshStandardMaterial({ map: ortho, roughness: 1, metalness: 0 });
+    sol.onBeforeCompile = (sh) => {
+      this.fondreBords(sh);
+      Object.assign(sh.uniforms, this.uniformsMonde);
+      sh.uniforms.uMasques = { value: masques };
+      sh.fragmentShader = sh.fragmentShader.replace('#include <map_fragment>', /* glsl */`
+        vec3 o = texture2D(map, vMapUv).rgb;
+        float veg = texture2D(uMasques, vMapUv).r;
+        float l = dot(o, vec3(0.2126, 0.7152, 0.0722));
+        vec3 c = max(mix(vec3(l), o, 1.25), 0.0);
+        // Prairies et cultures : on tire les beiges vers des verts tendres de juin
+        float paille = smoothstep(0.0, 0.08, o.r - o.g * 0.92) * (1.0 - smoothstep(0.05, 0.2, veg));
+        c = mix(c * vec3(0.92, 1.06, 0.82), mix(c, vec3(l) * vec3(0.78, 1.08, 0.52), 0.6), paille);
+        // Ombres déjà présentes sur la photo : on les éclaircit, les vraies ombres sont calculées en 3D
+        float ombrePhoto = (1.0 - smoothstep(0.025, 0.09, l)) * (1.0 - smoothstep(0.05, 0.2, veg));
+        c = mix(c, vec3(0.075, 0.12, 0.035), ombrePhoto * 0.8);
+        // Sous-bois : vert très sombre entre les houppiers
+        c = mix(c, vec3(0.018, 0.035, 0.014), smoothstep(0.08, 0.3, veg) * 0.9);
+        // Eau libre : sombre, lisse, avec le reflet du ciel en incidence rasante
+        eauMasque = texture2D(uMasques, vMapUv).g;
+        c = mix(c, vec3(0.006, 0.022, 0.03), eauMasque);
+        diffuseColor.rgb *= c * 1.25;`)
+        .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n roughnessFactor = mix(roughnessFactor, 0.12, eauMasque);')
+        .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\n totalEmissiveRadiance += eauMasque * uCielEau * (0.2 + 1.6 * pow(1.0 - abs(dot(normalize(vViewPosition), normal)), 3.0));')
+        .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+          if (eauMasque > 0.01) {                   // vaguelettes : deux houles croisées qui dérivent
+            vec2 p = vMondeXZ * 0.07; float t = uTemps;
+            vec2 dn = vec2(sin(p.x * 1.7 + t * 0.9 + sin(p.y * 1.3 + t * 0.5)), cos(p.y * 1.9 - t * 0.7 + sin(p.x * 1.1 - t * 0.3)))
+                    + 0.5 * vec2(sin(p.x * 4.3 - t * 1.6 + p.y * 2.1), cos(p.y * 3.7 + t * 1.3 - p.x * 1.7));
+            normal = normalize(normal + eauMasque * (viewMatrix * vec4(dn.x, 0.0, dn.y, 0.0)).xyz * 0.14);
+          }`)
+        .replace('void main() {', 'uniform sampler2D uMasques; uniform float uTemps; uniform vec3 uCielEau;\nvoid main() {\n float eauMasque = 0.0;');
+    };
+    const terrain = new THREE.Mesh(b.geo, sol);
+    terrain.receiveShadow = true;
+    this.terrain = terrain;
+    this.scene.add(terrain);
+
+    // Forêt : un houppier par arbre repéré dans le LiDAR, teinté avec sa vraie couleur sur la photo
+    const [x0, x1, z0, z1] = b.limites, n = arbres.length / 8;
+    const garder = [];
+    for (let k = 0; k < n; k++) {
+      const x = arbres[k * 8], z = arbres[k * 8 + 1];
+      if (x > x0 + 4 && x < x1 - 4 && z > z0 + 4 && z < z1 - 4) garder.push(k);
+    }
+    const forme = new THREE.IcosahedronGeometry(1, 1);
+    const pos = forme.attributes.position;
+    for (let k = 0; k < pos.count; k++) {          // houppier un peu aplati et irrégulier
+      const x = pos.getX(k), y = pos.getY(k), z = pos.getZ(k);
+      const bosse = 1 + 0.12 * Math.sin(x * 5.1 + z * 3.7) * Math.cos(y * 4.3);
+      pos.setXYZ(k, x * bosse, (y > 0 ? y * 0.85 : y * 0.45) * bosse, z * bosse);
+    }
+    forme.computeVertexNormals();
+    const mat = new THREE.MeshStandardMaterial({ roughness: 0.92, metalness: 0, flatShading: false });
+    mat.onBeforeCompile = (sh) => this.fondreBords(sh);
+    const foret = new THREE.InstancedMesh(forme, mat, garder.length);
+    const m = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler(), p = new THREE.Vector3(), sc = new THREE.Vector3(), c = new THREE.Color();
+    let graine = 1;
+    const alea = () => ((graine = (graine * 16807) % 2147483647) / 2147483647);
+    garder.forEach((k, idx) => {
+      const a = arbres.subarray(k * 8, k * 8 + 8);
+      const h = a[3] * 1.35, r = a[4] * 1.1;
+      p.set(a[0], (a[2] - d.altitude_min) * this.exag + h - r * 0.7, a[1]);
+      e.set(0, alea() * 6.28, 0); q.setFromEuler(e);
+      sc.set(r * (0.9 + alea() * 0.2), r * (0.9 + alea() * 0.3), r * (0.9 + alea() * 0.2));
+      foret.setMatrixAt(idx, m.compose(p, q, sc));
+      // Couleur réelle, saturée et poussée vers des verts de fin de printemps
+      c.setRGB(a[5], a[6], a[7], THREE.SRGBColorSpace);
+      const l = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+      c.setRGB(Math.max(0, l + (c.r - l) * 1.6) * 0.95, Math.max(0, l + (c.g - l) * 1.6) * 1.12, Math.max(0, l + (c.b - l) * 1.6) * 0.7);
+      c.multiplyScalar(1.5 * (0.85 + alea() * 0.3));
+      foret.setColorAt(idx, c);
+    });
+    foret.castShadow = true; foret.receiveShadow = true;
+    this.scene.add(foret);
+    this.foret = foret;
+
+    this.creerMaisons(maisons);
+
+    // Lumière : soleil (ou lune) avec ombres portées, et ciel
+    const soleil = new THREE.DirectionalLight(0xffffff, 1);
+    this.centreMonde = new THREE.Vector3((x0 + x1) / 2, 0, (z0 + z1) / 2);
+    soleil.target.position.copy(this.centreMonde);
+    soleil.castShadow = true;
+    const cam = soleil.shadow.camera, demi = Math.hypot(x1 - x0, z1 - z0) / 2 + 50;
+    cam.left = -demi; cam.right = demi; cam.top = demi; cam.bottom = -demi; cam.near = 100; cam.far = 9000;
+    soleil.shadow.mapSize.set(this.mobile ? 2048 : 4096, this.mobile ? 2048 : 4096);
+    soleil.shadow.bias = -0.0006; soleil.shadow.normalBias = 1.5;
+    this.soleil = soleil;
+    this.ciel = new THREE.HemisphereLight(0xffffff, 0x000000, 1);
+    this.scene.add(soleil, soleil.target, this.ciel);
+  }
+
+  // Applique une lumière de la vue « monde » : jour, soir ou nuit
+  appliquerLumiere(nom) {
+    const l = LUMIERES[nom] ?? LUMIERES.jour;
+    this.lumiere = nom;
+    const dir = new THREE.Vector3(...l.soleil).normalize().multiplyScalar(4000);
+    this.soleil.position.copy(this.centreMonde).add(dir);
+    this.soleil.color.set(l.couleur); this.soleil.intensity = l.force;
+    this.soleil.shadow.bias = nom === 'soir' ? -0.0012 : -0.0006;
+    this.ciel.color.set(l.ciel); this.ciel.groundColor.set(l.sol); this.ciel.intensity = l.forceCiel;
+    this.scene.background.set(l.fond); this.uniformsBord.uFondBord.value.set(l.fond);
+    this.renderer.toneMappingExposure = l.exposition;
+    if (this.bloom) this.bloom.strength = l.bloom * (this.mobile ? 0.6 : 1);
+    this.uniformsMonde.uCielEau.value.set(...l.eau);
+    if (this.fenetres) this.fenetres.material.uniforms.uForce.value = l.fenetres;
+  }
+
+  // Ajoute le fondu des bords (rectangle arrondi) à un matériau standard
+  fondreBords(sh) {
+    Object.assign(sh.uniforms, this.uniformsBord);
+    sh.vertexShader = sh.vertexShader
+      .replace('void main() {', 'varying vec2 vMondeXZ;\nvoid main() {')
+      .replace('#include <project_vertex>', `#include <project_vertex>
+        vec4 pMonde = vec4(transformed, 1.0);
+        #ifdef USE_INSTANCING
+          pMonde = instanceMatrix * pMonde;
+        #endif
+        vMondeXZ = (modelMatrix * pMonde).xz;`);
+    sh.fragmentShader = sh.fragmentShader
+      .replace('void main() {', 'varying vec2 vMondeXZ; uniform vec2 uCentreBord, uDemi; uniform float uMarge; uniform vec3 uFondBord;\nvoid main() {')
+      .replace('#include <opaque_fragment>', `
+        vec2 dehors = max(abs(vMondeXZ - uCentreBord) - uDemi + uMarge, 0.0);
+        outgoingLight = mix(uFondBord, outgoingLight, 1.0 - smoothstep(0.0, uMarge, length(dehors)));
+        #include <opaque_fragment>`);
+  }
+
+  // Maisons : murs clairs et toits à deux pans dans la couleur relevée sur la photo
+  creerMaisons(liste) {
+    const { d } = this, positions = [], couleurs = [], index = [];
+    const ajouter = (sommets, faces, couleur) => {
+      const k0 = positions.length / 3;
+      sommets.forEach((p) => { positions.push(...p); couleurs.push(...couleur); });
+      faces.forEach((f) => index.push(...f.map((i) => i + k0)));
+    };
+    const c = new THREE.Color();
+    for (const [x, z, sol, L, l, angle, h, r, v, b] of liste) {
+      const ax = Math.cos(angle), az = Math.sin(angle);
+      const P = (u, w, y) => [x + u * ax - w * az, y, z + u * az + w * ax];
+      const y0 = (sol - d.altitude_min) * this.exag - 2, hm = Math.max(3.5, h * 0.62) * 1.25, y1 = y0 + 2 + hm, yf = y1 + Math.min(l * 0.42, 5.5) * 1.25;
+      const a = L / 2, w = l / 2, deborde = 0.6;
+      c.setRGB(0.80, 0.74, 0.64, THREE.SRGBColorSpace);
+      const mur = [c.r, c.g, c.b];
+      // Murs (4 faces)
+      ajouter([P(-a, -w, y0), P(a, -w, y0), P(a, -w, y1), P(-a, -w, y1), P(a, w, y0), P(-a, w, y0), P(-a, w, y1), P(a, w, y1)],
+        [[0, 2, 1], [0, 3, 2], [4, 6, 5], [4, 7, 6], [1, 7, 4], [1, 2, 7], [5, 3, 0], [5, 6, 3]], mur);
+      // Pignons
+      ajouter([P(a, -w, y1), P(a, w, y1), P(a, 0, yf), P(-a, w, y1), P(-a, -w, y1), P(-a, 0, yf)], [[0, 2, 1], [3, 5, 4]], mur);
+      // Toit : couleur de la photo, un peu plus franche
+      c.setRGB(r, v, b, THREE.SRGBColorSpace);
+      const lt = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+      const toit = [Math.max(0, lt + (c.r - lt) * 1.5) * 1.1, Math.max(0, lt + (c.g - lt) * 1.5) * 1.1, Math.max(0, lt + (c.b - lt) * 1.5) * 1.1];
+      const A = a + deborde, W = w + deborde, yb = y1 - deborde * 0.8;
+      ajouter([P(-A, -W, yb), P(A, -W, yb), P(A, 0, yf), P(-A, 0, yf), P(A, W, yb), P(-A, W, yb)], [[0, 2, 1], [0, 3, 2], [4, 2, 3], [4, 3, 5]], toit);
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    g.setAttribute('color', new THREE.Float32BufferAttribute(couleurs, 3));
+    g.setIndex(index);
+    g.computeVertexNormals();
+    const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85, flatShading: true, side: THREE.DoubleSide });
+    mat.onBeforeCompile = (sh) => this.fondreBords(sh);
+    const maisons = new THREE.Mesh(g, mat);
+    maisons.castShadow = true; maisons.receiveShadow = true;
+    this.scene.add(maisons);
+
+    // Fenêtres allumées le soir et la nuit : une ou deux lueurs chaudes par maison, plus le corral
+    const lueurs = [], tailles = [];
+    let graine = 3;
+    const alea = () => ((graine = (graine * 16807) % 2147483647) / 2147483647);
+    for (const [x, z, sol, L, l, angle] of liste) {
+      const ax = Math.cos(angle), az = Math.sin(angle), y = (sol - d.altitude_min) * this.exag + 4;
+      const nb = L > 14 ? 2 : 1;
+      for (let k = 0; k < nb; k++) {
+        if (alea() < 0.25) continue;                    // toutes les maisons ne sont pas éveillées
+        const u = (alea() - 0.5) * L * 0.7, w = (alea() < 0.5 ? -1 : 1) * (l / 2 + 0.6);
+        lueurs.push(x + u * ax - w * az, y, z + u * az + w * ax); tailles.push(18 + alea() * 12);
+      }
+    }
+    const depart = this.d.trace.points[0];
+    lueurs.push(depart[0], (depart[2] - d.altitude_min) * this.exag + 12, depart[1]); tailles.push(260);
+    const gl = new THREE.BufferGeometry();
+    gl.setAttribute('position', new THREE.Float32BufferAttribute(lueurs, 3));
+    gl.setAttribute('aTaille', new THREE.Float32BufferAttribute(tailles, 1));
+    this.fenetres = new THREE.Points(gl, new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+      uniforms: { uForce: { value: 0 }, uEchelle: { value: this.renderer.getPixelRatio() } },
       vertexShader: /* glsl */`
-        varying vec2 vUv; varying vec3 vMonde; varying float vDistance;
-        void main() {
-          vUv = uv;
-          vec4 m = modelMatrix * vec4(position, 1.0);
-          vMonde = m.xyz;
-          vec4 v = viewMatrix * m; vDistance = -v.z;
-          gl_Position = projectionMatrix * v;
-        }`,
+        attribute float aTaille; uniform float uEchelle; varying float vTaille;
+        void main() { vec4 mv = modelViewMatrix * vec4(position, 1.0); vTaille = aTaille;
+          gl_PointSize = clamp(aTaille * 900.0 / -mv.z, 3.0, 220.0) * uEchelle; gl_Position = projectionMatrix * mv; }`,
       fragmentShader: /* glsl */`
-        uniform sampler2D uOrtho, uRelief;
-        uniform vec3 uSoleil, uCouleurSoleil, uCiel, uBrume, uFond;
-        uniform float uSaturation, uExag, uNuit;
-        varying vec2 vUv; varying vec3 vMonde; varying float vDistance;
+        uniform float uForce; varying float vTaille;
         void main() {
-          vec3 albedo = texture2D(uOrtho, vUv).rgb;
-          vec4 rel = texture2D(uRelief, vUv);
-          float nx = rel.r * 2.0 - 1.0, nz = rel.g * 2.0 - 1.0;
-          float ny = sqrt(max(0.0, 1.0 - nx * nx - nz * nz));
-          vec3 n = normalize(vec3(nx * uExag, ny, nz * uExag));
-          float vegetation = rel.b;
+          float d = length(gl_PointCoord - 0.5) * 2.0;
+          float a = pow(max(0.0, 1.0 - d), 2.2) * uForce * (vTaille > 100.0 ? 0.45 : 1.0);
+          gl_FragColor = vec4(vec3(1.0, 0.62, 0.28) * a * 1.6, a);
+        }`,
+    }));
+    this.fenetres.renderOrder = 4;
+    this.scene.add(this.fenetres);
+  }
 
-          // Étalonnage : champs presque gris, forêt d'un vert profond, comme une vue aérienne retouchée
-          float lum = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
-          float sat = mix(uSaturation * 0.45, uSaturation, smoothstep(0.05, 0.35, vegetation));
-          vec3 c = mix(vec3(lum), albedo, sat);
-          c *= mix(vec3(1.0), vec3(0.86, 1.02, 0.90), smoothstep(0.1, 0.5, vegetation));
-
-          // Lumière rasante + ciel, occlusion douce sous la canopée
-          float diffus = max(dot(n, uSoleil), 0.0);
-          vec3 lumiere = uCiel * (0.45 + 0.55 * n.y) + uCouleurSoleil * diffus * 1.35;
-          c *= lumiere * (1.0 - 0.18 * vegetation);
-
-          // Nuit : clair de lune, presque monochrome
-          float lune = max(dot(n, uSoleil), 0.0);
-          vec3 nuit = vec3(lum) * vec3(0.55, 0.66, 0.92) * (0.16 + 1.15 * lune);
-          c = mix(c, nuit, uNuit);
-
-          // Brume avec la distance, puis fondu de l'île vers le fond sur les bords des données
-          float brume = 1.0 - exp(-vDistance * 0.00016);
-          c = mix(c, uBrume, brume * 0.85);
-          vec2 b = min(vUv, 1.0 - vUv);
-          float bord = smoothstep(0.0, 0.16, min(b.x, b.y));
-          c = mix(uFond, c, bord);
-          gl_FragColor = vec4(c, 1.0);
-          #include <tonemapping_fragment>
-          #include <colorspace_fragment>
+  // Flou de maquette : net au centre, doux en haut et en bas de l'image (effet tilt-shift)
+  creerFlouMaquette() {
+    return new ShaderPass({
+      uniforms: { tDiffuse: { value: null }, uPixel: { value: new THREE.Vector2(1 / 1440, 1 / 900) } },
+      vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+      fragmentShader: /* glsl */`
+        uniform sampler2D tDiffuse; uniform vec2 uPixel; varying vec2 vUv;
+        void main() {
+          float f = smoothstep(0.18, 0.5, abs(vUv.y - 0.48)) * 3.5;
+          vec4 s = vec4(0.0); float t = 0.0;
+          for (int i = -3; i <= 3; i++) for (int j = -3; j <= 3; j++) {
+            float w = exp(-float(i * i + j * j) / 6.0);
+            s += texture2D(tDiffuse, vUv + vec2(float(i), float(j)) * uPixel * f) * w; t += w;
+          }
+          gl_FragColor = s / t;
         }`,
     });
-    this.terrain = new THREE.Mesh(geo, mat);
-    this.scene.add(this.terrain);
   }
 
   // Tracé : ruban posé sur le terrain, plein derrière le coureur suivi, en pointillés devant
@@ -208,7 +398,7 @@ export class Scene3D {
       g.setIndex(index);
       return g;
     };
-    this.uniformsTrace = { uProgression: { value: 0 }, uTemps: { value: 0 }, uCouleur: { value: new THREE.Vector3(...this.ambiance.trace) } };
+    this.uniformsTrace = { uProgression: { value: 0 }, uTemps: { value: 0 }, uCouleur: { value: new THREE.Vector3(1, 1, 1) } };
     const shader = (halo) => new THREE.ShaderMaterial({
       uniforms: this.uniformsTrace, transparent: true, depthWrite: false, depthTest: false, side: THREE.DoubleSide,
       blending: halo ? THREE.AdditiveBlending : THREE.NormalBlending,
@@ -268,19 +458,61 @@ export class Scene3D {
     this.points = new THREE.Points(g, mat);
     this.points.renderOrder = 5;
     this.scene.add(this.points);
+
+    // Balises : un fin faisceau lumineux au-dessus de chaque coureur, visible même au-dessus des arbres
+    const faisceau = new THREE.CylinderGeometry(1, 1, 1, 10, 1, true).translate(0, 0.5, 0);
+    faisceau.setAttribute('aCouleur', new THREE.InstancedBufferAttribute(new Float32Array(max * 3), 3));
+    this.balises = new THREE.InstancedMesh(faisceau, new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false, depthTest: false, blending: THREE.AdditiveBlending,
+      vertexShader: /* glsl */`
+        attribute vec3 aCouleur; varying vec3 vCouleur; varying float vH;
+        void main() { vCouleur = aCouleur; vH = position.y; gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0); }`,
+      fragmentShader: /* glsl */`
+        varying vec3 vCouleur; varying float vH;
+        void main() { float a = pow(1.0 - vH, 2.4) * 0.55; gl_FragColor = vec4(vCouleur * a, a); }`,
+    }), max);
+    this.balises.count = 0;
+    this.balises.frustumCulled = false;
+    this.balises.renderOrder = 4;
+    this.scene.add(this.balises);
+
+    // Onde au sol autour du coureur suivi
+    this.onde = new THREE.Mesh(new THREE.RingGeometry(0.7, 1, 64).rotateX(-Math.PI / 2), new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false, depthTest: false, blending: THREE.AdditiveBlending,
+      uniforms: { uPhase: { value: 0 }, uCouleur: { value: new THREE.Color(1, 1, 1) } },
+      vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+      fragmentShader: 'uniform float uPhase; uniform vec3 uCouleur; void main() { float a = (1.0 - uPhase) * 0.8; gl_FragColor = vec4(uCouleur * a, a); }',
+    }));
+    this.onde.visible = false; this.onde.renderOrder = 4;
+    this.scene.add(this.onde);
   }
 
-  // Met à jour les coureurs : liste de { id, distance, couleur [r,g,b], taille }
+  // Met à jour les coureurs : liste de { id, distance, couleur [r,g,b], taille, selection }
   majCoureurs(liste) {
     const g = this.points.geometry, p = g.attributes.position, c = g.attributes.aCouleur, s = g.attributes.aTaille;
+    const cb = this.balises.geometry.attributes.aCouleur, m = new THREE.Matrix4();
+    // Faisceaux plus hauts quand la caméra est loin, pour rester lisibles en vue d'ensemble
+    const recul = this.camera.position.distanceTo(this.controles.target), hBase = THREE.MathUtils.clamp(recul * 0.035, 25, 160);
     this.positionsCoureurs = new Map();
+    this.onde.visible = false;
     liste.forEach((r, i) => {
       const v = this.pointTrace(r.distance);
       v.y += 6 * this.exag;
       p.setXYZ(i, v.x, v.y, v.z); c.setXYZ(i, ...r.couleur); s.setX(i, r.taille);
+      const h = hBase * (r.selection ? 1.8 : 1), rayon = (r.selection ? 3.5 : 2.2) * hBase / 40;
+      m.makeScale(rayon, h, rayon).setPosition(v.x, v.y, v.z);
+      this.balises.setMatrixAt(i, m); cb.setXYZ(i, ...r.couleur);
+      if (r.selection) {
+        const phase = (performance.now() / 1600) % 1, taille = (12 + phase * 55) * hBase / 40;
+        this.onde.position.set(v.x, v.y - 3 * this.exag, v.z); this.onde.scale.setScalar(taille);
+        this.onde.material.uniforms.uPhase.value = phase; this.onde.material.uniforms.uCouleur.value.setRGB(...r.couleur);
+        this.onde.visible = true;
+      }
       this.positionsCoureurs.set(r.id, v);
     });
     g.setDrawRange(0, liste.length);
+    this.balises.count = liste.length;
+    this.balises.instanceMatrix.needsUpdate = true; cb.needsUpdate = true;
     p.needsUpdate = c.needsUpdate = s.needsUpdate = true;
   }
 
@@ -309,14 +541,11 @@ export class Scene3D {
     this.camera.lookAt(c);
   }
 
-  changerAmbiance(nom) {
-    const a = AMBIANCES[nom] ?? AMBIANCES.jour, u = this.uniformsTerrain;
-    this.ambiance = a;
-    u.uSoleil.value.set(...a.soleil).normalize(); u.uCouleurSoleil.value.set(...a.couleurSoleil); u.uCiel.value.set(...a.ciel);
-    u.uBrume.value.set(a.brume); u.uFond.value.set(a.fond); u.uSaturation.value = a.saturation; u.uNuit.value = a.nuit;
-    this.scene.background.set(a.fond);
-    this.renderer.toneMappingExposure = a.exposition;
-    this.bloom.strength = a.nuit ? 0.75 : 0.38;
+  // Place la caméra sur un point du terrain (x, z en mètres), à une distance et sous des angles donnés
+  cadrer(x, z, distance, polaire, azimut) {
+    this.centre = new THREE.Vector3(x, this.altitude(x, z), z);
+    this.controles.target.copy(this.centre);
+    this.placerCamera(distance, polaire, azimut);
   }
 
   // Centre doucement la caméra sur un point
@@ -337,6 +566,7 @@ export class Scene3D {
     }
     this.controles.update(dt);
     this.uniformsTrace.uTemps.value += dt;
+    this.uniformsMonde.uTemps.value += dt;
     this.composer.render();
   }
 }
