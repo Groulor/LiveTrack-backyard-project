@@ -161,6 +161,8 @@ def batiments(vegetation, mnt, mns, photo, eau, pas_x, pas_z, largeur_m, hauteur
         longueur, largeur = u.max() - u.min() + pas_x, v.max() - v.min() + pas_z
         cx += (u.max() + u.min()) / 2 * axe[0] - (v.max() + v.min()) / 2 * axe[1]
         cz += (u.max() + u.min()) / 2 * axe[1] + (v.max() + v.min()) / 2 * axe[0]
+        if largeur > longueur:                         # emprise presque carrée : le faîtage suit le plus grand côté
+            longueur, largeur, angle = largeur, longueur, angle + math.pi / 2
         r, g, b = np.median(photo[j, i], axis=0)
         liste.append([round(float(cx), 1), round(float(cz), 1), round(float(np.median(mnt[j, i])), 2),
                       round(float(longueur), 1), round(float(largeur), 1), round(angle, 3),
