@@ -5,9 +5,11 @@ import { creerCoureurs, etatCourse, horloge, compteARebours, minutesSecondes, te
 const params = new URLSearchParams(location.search);
 const vitesse = Number(params.get('vitesse') ?? 4);             // secondes de course par seconde réelle
 let t = Number(params.get('t') ?? 6 * 3600 + 2830);              // secondes depuis 17:00 (23:47:10 par défaut)
-// Ambiance : celle demandée dans l'adresse, sinon la nuit entre 22:00 et 6:00 (heure de course)
+// Ambiance : celle demandée dans l'adresse, sinon selon l'heure de course (soir de 20:00 à 22:00, nuit jusqu'à 5:00, aube jusqu'à 7:00)
 const heure = (17 + Math.floor(t / 3600)) % 24;
-let ambiance = params.get('ambiance') ?? (heure >= 22 || heure < 6 ? 'nuit' : 'jour');
+const AMBIANCES = ['jour', 'soir', 'nuit'];
+const ambianceSelonHeure = (h) => (h >= 22 || h < 5 ? 'nuit' : h >= 20 || h < 7 ? 'soir' : 'jour');
+let ambiance = params.get('ambiance') ?? ambianceSelonHeure(heure);
 const mobile = matchMedia('(max-width: 760px)').matches;
 const $ = (id) => document.getElementById(id);
 
@@ -25,6 +27,13 @@ const suivis = [selection, ...etat.coureurs.filter((c) => c.statut !== 'elimine'
 
 const scene = new Scene3D($('scene'), d, { ambiance, mobile, rotation: !params.has('fixe'), surSelection: selectionner });
 await scene.init();
+// Point de vue de départ demandé dans l'adresse : « proche » du coureur suivi, ou x,z,distance,angle,azimut
+const vue = params.get('camera')?.split(',').map(Number);
+if (vue?.length === 5) scene.cadrer(vue[0], vue[1], vue[2], vue[3], vue[4]);
+else if (params.get('camera') === 'proche') {
+  const v = scene.pointTrace(etat.coureurs.find((x) => x.id === selection).progression * L);
+  scene.cadrer(v.x, v.z, mobile ? 1300 : 1100, 0.9, -0.6);
+}
 
 // Repères posés sur la carte (corral, kilomètres, coureur suivi)
 const etiquettes = $('etiquettes');
@@ -80,7 +89,7 @@ function basculer(vue) {
 boutons.forEach((b) => b.addEventListener('click', () => basculer(b.dataset.vue)));
 requestAnimationFrame(() => basculer('carte'));
 $('recherche').addEventListener('input', majClassement);
-$('ambiance').addEventListener('click', () => { ambiance = ambiance === 'jour' ? 'nuit' : 'jour'; scene.changerAmbiance(ambiance); });
+$('ambiance').addEventListener('click', () => { ambiance = AMBIANCES[(AMBIANCES.indexOf(ambiance) + 1) % 3]; scene.appliquerLumiere(ambiance); });
 
 function retourTexte(c) {
   if (c.statut === 'elimine') return c.raison === 'abandon' ? `Arrêt après ${c.boucles} boucles` : `Hors délai, boucle ${c.boucles + 1}`;
@@ -169,7 +178,8 @@ function boucle(maintenant) {
   scene.majCoureurs(visibles.map((c) => ({
     id: c.id, distance: c.progression * L,
     couleur: c.id === selection ? [1, 1, 1] : COULEURS[c.statut],
-    taille: c.id === selection ? 30 : suivis.includes(c.id) ? 22 : 16,
+    taille: c.id === selection ? 34 : suivis.includes(c.id) ? 26 : 20,
+    selection: c.id === selection,
   })));
   const sel = etat.coureurs.find((c) => c.id === selection);
   scene.uniformsTrace.uProgression.value = sel && COULEURS[sel.statut] ? sel.progression * L : 0;
